@@ -16,7 +16,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from models.nn import (
+from .nn import (
     avg_pool_nd,
     checkpoint,
     conv_nd,
@@ -475,6 +475,8 @@ class UNetModel(nn.Module):
     resblock_updown: bool = False
     use_new_attention_order: bool = False
     with_fourier_features: bool = False
+    output_mode: str = "standard"
+    direction_head: bool = True
     ignore_time: bool = False
     input_projection: bool = True
 
@@ -484,8 +486,15 @@ class UNetModel(nn.Module):
     def __post_init__(self):
         super().__init__()
 
+        self.data_channels = self.in_channels
         if self.with_fourier_features:
             self.in_channels += 12
+
+        if self.output_mode not in ("standard", "distance_direction"):
+            raise ValueError(f"Unknown UNet output mode: {self.output_mode}")
+
+        if self.output_mode == "distance_direction":
+            self.out_channels = self.data_channels + 1 if self.direction_head else 1
 
         if self.num_heads_upsample == -1:
             self.num_heads_upsample = self.num_heads
@@ -707,6 +716,11 @@ class UNetModel(nn.Module):
             h = module(h, emb)
         h = h.type(x.dtype)
         result = self.out(h)
+        if self.output_mode == "distance_direction":
+            if not self.direction_head:
+                return result
+            vector, distance = torch.split(result, [self.data_channels, 1], dim=1)
+            return vector, distance
         return result
 
 

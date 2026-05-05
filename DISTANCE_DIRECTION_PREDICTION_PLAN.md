@@ -2,7 +2,12 @@
 
 ## Goal
 
-Add an MPPM-inspired latent projection mode to SiT. The model should learn a scalar distance-to-projection target in VAE latent space, and optionally learn a direct direction field toward that target.
+Add an MPPM-inspired projection prediction mode to the existing SiT transport/diffusion stack, while making the backbone pluggable:
+
+- **SiT backbone on ImageNet**: train and predict in VAE latent tensor space.
+- **UNet backbone on CIFAR**: train and predict directly in image/pixel tensor space.
+
+The model should learn a scalar distance-to-projection target and a direct direction field toward that target. The representation space is dataset dependent, but the transport engine, prediction contract, and loss dispatch should be shared.
 
 The projection update is represented as:
 
@@ -17,7 +22,74 @@ training direction:  predicted direction | distance-gradient direction | both
 inference direction: predicted direction | distance-gradient direction
 ```
 
-This plan covers the logical API/model changes and the first MPPM-on-latents training loss shape. Exact loss weights, final normalization choices, default step size, and sampler conversions should be added later.
+This plan covers the logical API/model changes, the backbone interface, and the first shared MPPM-style training loss. Exact loss weights, distance positivity/scale calibration, default sampler step size, and sampler conversions should be added later.
+
+## Implementation Status (2026-05-05)
+
+Phase 1 direct-direction training is implemented in this checkout.
+
+Implemented:
+
+- Shared MPPM helper package `mppm/` with output parsing, direction normalization, target construction, dummy-time creation, and direct distance/direction/shift loss.
+- `ModelType.DISTANCE_DIRECTION` in the SiT transport layer, with a training-loss branch that runs before the standard tensor shape assertion.
+- Constant dummy timestep conditioning for MPPM mode via `--mppm-dummy-t`.
+- Phase-1 loss support for `train_direction_source="prediction"` with explicit `NotImplementedError` guards for gradient and both modes.
+- Explicit sampler guards: distance/direction ODE/SDE conversion is not implemented and fails clearly instead of silently using velocity/score logic.
+- SiT `output_mode="distance_direction"` with `(direction, distance)` or distance-only outputs, while preserving standard `learn_sigma` behavior.
+- Continuous UNet `output_mode="distance_direction"` with data-channel-aware output splitting.
+- Package-relative UNet imports under `UNet/` to avoid the `models` module-name collision with `SiT/models.py`.
+- Shared backbone/data CLI flags for `--backbone`, `--dataset`, `--representation`, and `--unet-arch`.
+- CIFAR10 pixel-space training path through `SiT/train.py`, without VAE loading or VAE encoding.
+- Checkpoint argument validation for backbone, dataset, representation, prediction mode, and `direction_head`.
+- Focused tests for helpers, SiT output mode, UNet output mode, and transport loss dispatch.
+
+Current validation:
+
+```bash
+/home/sz_dev/mppm-sit/.venv/bin/python -m unittest discover -s tests -v
+/home/sz_dev/mppm-sit/.venv/bin/python -m compileall mppm SiT UNet tests
+/home/sz_dev/mppm-sit/.venv/bin/python SiT/sample.py ODE \
+  --prediction distance_direction \
+  --backbone unet \
+  --dataset cifar10 \
+  --representation pixel \
+  --image-size 32
+```
+
+Expected result for the sampling smoke test:
+
+```text
+NotImplementedError: distance_direction sampling is not implemented yet
+```
+
+Ready next experiment:
+
+```bash
+cd /home/sz_dev/mppm-sit/SiT
+torchrun --standalone --nnodes=1 --nproc_per_node=1 train.py \
+  --backbone unet \
+  --dataset cifar10 \
+  --representation pixel \
+  --unet-arch cifar10 \
+  --image-size 32 \
+  --data-path /data/cloudnn/ShaiZucker/mppm-dist-data/cifar10 \
+  --results-dir /data/cloudnn/ShaiZucker/mppm-dist-data/results \
+  --prediction distance_direction \
+  --direction-head \
+  --train-direction-source prediction \
+  --mppm-dummy-t 0.0 \
+  --global-batch-size 128 \
+  --num-workers 4
+```
+
+Still not implemented:
+
+- Distance/direction sampler conversion.
+- `sample_direction_source="distance_gradient"` sampling.
+- `train_direction_source="distance_gradient"` and `"both"` training.
+- Distance positivity parameterization or scale calibration.
+- Clean-target boundary loss `L_boundary`.
+- Class-conditional CIFAR and CIFAR guidance behavior.
 
 ## Scope: MPPM, Not LMPPM
 
@@ -38,11 +110,182 @@ The only idea being borrowed from MPPM is the projection decomposition:
 projection vector = distance to target * direction toward target
 ```
 
-In this SiT repo, training already happens in VAE latent tensor space. That does not mean we are implementing LMPPM. The VAE is fixed infrastructure, and SiT still learns a transport field.
+For SiT/ImageNet runs, training already happens in VAE latent tensor space. That does not mean we are implementing LMPPM. The VAE is fixed infrastructure, and the backbone still learns a transport/projection field.
+
+For UNet/CIFAR runs, training happens directly in image/pixel tensor space. There is no trainable encoder or decoder in the MPPM sense. The same projection decomposition is applied to CIFAR tensors instead of ImageNet latents.
+
+## Shared Representation Contract
+
+Use the same notation for both backbones:
+
+```text
+x0: noise sample in the active representation space
+x1: clean data sample in the active representation space
+xt: interpolated sample along the path from x0 to x1
+```
+
+The active representation space is:
+
+| Backbone | Dataset | Representation | Typical channels |
+| --- | --- | --- | --- |
+| SiT | ImageNet | VAE latent tensor | `C = 4` |
+| UNet | CIFAR | image/pixel tensor | `C = 3` |
+
+The shared transport/loss code should not depend on whether `xt` is a VAE latent or a pixel image. Representation-specific code prepares `x1`; backbone-specific code produces the shared output contract:
+
+```text
+direction/vector field: [B, C, H, W]
+distance/scalar field: [B, 1, H, W]
+```
+
+## What Is Shared
+
+Use the existing SiT transport/diffusion code as the shared engine. The UNet should plug into that engine as an alternative backbone, instead of getting a separate diffusion/training stack.
+
+Shared across SiT/ImageNet and UNet/CIFAR:
+
+- SiT training loop shell, after adding dataset/representation adapters
+- `Transport` path sampling and loss dispatch
+- model prediction type selection through `ModelType`
+- distance/direction output parsing from either `(direction, distance)` or `[B, C + 1, H, W]`
+- direction normalization
+- target construction from `xt` and `x1`
+- distance, direction, and shift losses
+- dummy-time helper logic
+- checkpoint/config naming for prediction mode and loss weights
+- SiT sampling script interface once distance/direction sampler conversion exists
+
+Still dataset/representation specific:
+
+- ImageNet `ImageFolder` loading
+- CIFAR image loading
+- SiT/ImageNet VAE encode/decode pipeline
+- UNet/CIFAR pixel-space preprocessing and deprocessing
+- label conventions, including SiT classifier-free guidance labels
+
+Still backbone specific:
+
+- SiT patchify/unpatchify and transformer blocks
+- UNet convolutional architecture code
+- the wrapper that adapts `UNetModel.forward(x, timesteps, extra)` to the SiT-style backbone call
+
+The intended code shape is:
+
+```text
+mppm/
+  __init__.py
+  distance_direction.py
+  backbones.py
+```
+
+`mppm/distance_direction.py` should provide functions such as:
+
+```python
+parse_distance_direction_output(...)
+normalize_direction(...)
+make_projection_targets(...)
+distance_direction_loss(...)
+make_dummy_t(...)
+```
+
+`mppm/backbones.py` should provide:
+
+```python
+UNetBackboneAdapter
+build_backbone(...)
+```
+
+The SiT transport engine then calls the shared helper regardless of backbone:
+
+```text
+SiT/transport/transport.py calls the shared loss on ImageNet VAE latents or CIFAR pixels.
+```
+
+Do not make UNet depend on SiT transformer internals. The sharing boundary is the backbone call interface: a model receives `(x, t, labels/extra)` and returns distance/direction predictions.
+
+## Backbone Selection
+
+Backbone selection should happen in the shared SiT training/sampling entrypoints through an explicit backbone flag.
+
+Add:
+
+```text
+--backbone sit | unet
+```
+
+The entrypoint uses this flag to build a backbone through a model factory. The shared distance/direction helper still must not inspect the model class, file path, dataset name, or tensor shape to decide whether it is handling SiT or UNet. It should only receive:
+
+```python
+model_output
+xt
+x1
+in_channels
+direction_head
+loss weights
+```
+
+The training/sampling engine is shared, but backbone construction and representation preparation are explicit:
+
+SiT backbone:
+
+```python
+model = SiT_models[args.model](
+    input_size=latent_size,
+    num_classes=args.num_classes,
+    output_mode="distance_direction" if args.prediction == "distance_direction" else "standard",
+    direction_head=args.direction_head,
+)
+```
+
+UNet backbone:
+
+```python
+unet = UNetModel(
+    **cifar_config,
+    output_mode="distance_direction" if args.prediction == "distance_direction" else "standard",
+    direction_head=args.direction_head,
+    ignore_time=True,
+)
+model = UNetBackboneAdapter(unet)
+```
+
+The `UNetBackboneAdapter` wrapper adapts UNet to the SiT-style backbone call interface:
+
+```python
+class UNetBackboneAdapter(nn.Module):
+    def __init__(self, unet):
+        super().__init__()
+        self.unet = unet
+
+    def forward(self, x, t, y=None):
+        extra = {}
+        if y is not None:
+            extra["label"] = y
+        return self.unet(x, t, extra)
+```
+
+This lets `Transport.training_losses()` call both backbones the same way:
+
+```python
+model_output = model(xt, t_model, **model_kwargs)
+```
+
+For unconditional CIFAR, `model_kwargs` can be empty. For class-conditional CIFAR later, pass labels through the same `y` keyword and let the wrapper translate it to UNet's `extra["label"]`.
+
+In this checkout, the relevant code lives in:
+
+| Area | Existing files |
+| --- | --- |
+| SiT model | `SiT/models.py` |
+| SiT transport/loss/sampler | `SiT/transport/transport.py`, `SiT/transport/__init__.py`, `SiT/transport/path.py` |
+| SiT CLI/training/sampling | `SiT/train_utils.py`, `SiT/train.py`, `SiT/sample.py`, `SiT/sample_ddp.py` |
+| UNet model/configs | `UNet/models/unet.py`, `UNet/models/model_configs.py`, `UNet/models/discrete_unet.py` |
+
+There is no `unet_lipman_2024/` tree in this repository. The Lipman UNet sources are under `UNet/`.
 
 ## Current Transport Setup
 
-The repo currently has one configurable `Transport` abstraction:
+The SiT tree currently has one configurable `Transport` abstraction:
 
 - `ModelType.NOISE`
 - `ModelType.SCORE`
@@ -61,6 +304,33 @@ Linear path + velocity prediction + no loss weighting
 ```
 
 Sampling supports ODE and SDE. DDIM is not currently implemented as a named sampler.
+
+The UNet tree in this checkout contains model definitions and configs only. It does not currently include a CIFAR training script. Instead of adding a separate UNet diffusion trainer, extend the SiT training/sampling entrypoints so the existing transport engine can use either a SiT backbone or a UNet backbone.
+
+Put the shared loss/output helpers and backbone wrappers somewhere importable from the SiT entrypoints, for example a small root-level package such as `mppm/`. Because `pyproject.toml` currently has `package = false` and the copied code trees use local import styles, also make the import path explicit. The README examples run SiT scripts from inside `SiT/`, so a root-level helper will require one of:
+
+```bash
+PYTHONPATH=/home/sz_dev/mppm-sit:$PYTHONPATH
+```
+
+or a small local shim inside `SiT/`. Do not assume a root-level helper is automatically importable when running `python train.py` from `SiT/`.
+
+The UNet files also use local imports such as `from models.unet import UNetModel`, while the SiT tree has `SiT/models.py`. That creates a real module-name collision if `SiT/train.py` tries to import UNet code by simply adding `UNet/` to `PYTHONPATH`: Python may resolve `models` to `SiT/models.py`, which is a module, not the UNet `models` package.
+
+Do not rely on raw `PYTHONPATH` ordering for this. This is a prerequisite for any shared backbone factory that imports UNet from the SiT entrypoints. For the first implementation, use the package-relative import strategy:
+
+- Make `UNet/` and `UNet/models/` importable packages by adding `__init__.py` files.
+- Change UNet local imports to package-relative imports, for example `from .unet import UNetModel`, `from .nn import ...`, and `from .discrete_unet import DiscreteUNetModel`.
+- Import UNet through a non-conflicting package name from SiT entrypoints.
+
+Only use a controlled `importlib` loader in `mppm/backbones.py` as a fallback if the package-relative refactor proves impossible. Do not leave the first implementation dependent on raw `PYTHONPATH` ordering.
+
+After that, the SiT entrypoint should import UNet through a non-conflicting name such as:
+
+```python
+from UNet.models.unet import UNetModel
+from UNet.models.model_configs import MODEL_CONFIGS
+```
 
 ## Proposed New Prediction Type
 
@@ -86,9 +356,9 @@ train_direction_source = "prediction" | "distance_gradient" | "both"
 sample_direction_source = "prediction" | "distance_gradient"
 ```
 
-- `direction_head`: whether SiT directly outputs a direction field in addition to distance.
+- `direction_head`: whether the backbone directly outputs a direction field in addition to distance.
 - `prediction`: use the directly predicted direction field.
-- `distance_gradient`: compute direction as the normalized negative gradient of the predicted distance with respect to the latent input.
+- `distance_gradient`: compute direction as the normalized negative gradient of the predicted distance with respect to the active input tensor.
 - `both`: train both the direct direction head and the distance-gradient direction.
 
 Training and inference do not have to use the same direction source. For example, training can supervise a direct direction head while inference can later test the distance-gradient direction. The distance-gradient option is closer to the paper's original MPPM formulation.
@@ -118,11 +388,142 @@ sample_direction_source = "distance_gradient"
 
 only after confirming that the learned distance field has useful gradients.
 
-Gradient-based training is phase 2. If `dir_from_gradient` is used inside `L_dir` or `L_shift`, backpropagation requires second-order gradients through SiT because the loss depends on the input-gradient of the predicted distance. This can be expensive in memory and compute, so keep it out of the first implementation.
+Gradient-based training is phase 2. If `dir_from_gradient` is used inside `L_dir` or `L_shift`, backpropagation requires second-order gradients through the backbone because the loss depends on the input-gradient of the predicted distance. This can be expensive in memory and compute, so keep it out of the first implementation.
+
+## CLI Contract
+
+Use the SiT training/sampling entrypoints as the shared diffusion engine and expose the backbone through CLI flags. SiT already has transport parser helpers in `SiT/train_utils.py`; extend those rather than creating a separate UNet CLI.
+
+Backbone/data flags:
+
+```bash
+--backbone sit
+--dataset imagenet
+--representation latent
+```
+
+or:
+
+```bash
+--backbone unet
+--dataset cifar10
+--representation pixel
+```
+
+First implementation should support these valid combinations:
+
+```text
+--backbone sit  --dataset imagenet --representation latent
+--backbone unet --dataset cifar10  --representation pixel
+```
+
+Core flag:
+
+```bash
+--prediction distance_direction
+```
+
+Distance/direction flags:
+
+```bash
+--direction-head / --no-direction-head
+--train-direction-source prediction
+--sample-direction-source prediction
+--mppm-dummy-t 0.0
+--lambda-dist 1.0
+--lambda-dir 1.0
+--lambda-shift 1.0
+```
+
+Allowed choices:
+
+```text
+--train-direction-source:  prediction | distance_gradient | both
+--sample-direction-source: prediction | distance_gradient
+```
+
+First implementation constraints:
+
+```text
+--direction-head must be true
+--train-direction-source must be prediction
+--sample-direction-source should be prediction
+```
+
+SiT/ImageNet example:
+
+```bash
+cd SiT
+PYTHONPATH=/home/sz_dev/mppm-sit:$PYTHONPATH \
+torchrun --nnodes=1 --nproc_per_node=N train.py \
+  --backbone sit \
+  --dataset imagenet \
+  --representation latent \
+  --model SiT-XL/2 \
+  --data-path /path/to/imagenet/train \
+  --prediction distance_direction \
+  --direction-head \
+  --train-direction-source prediction \
+  --sample-direction-source prediction \
+  --mppm-dummy-t 0.0
+```
+
+UNet/CIFAR example through the same SiT transport engine:
+
+```bash
+cd SiT
+PYTHONPATH=/home/sz_dev/mppm-sit:$PYTHONPATH \
+torchrun --standalone --nnodes=1 --nproc_per_node=N train.py \
+  --backbone unet \
+  --dataset cifar10 \
+  --representation pixel \
+  --unet-arch cifar10 \
+  --image-size 32 \
+  --data-path /path/to/cifar \
+  --prediction distance_direction \
+  --direction-head \
+  --train-direction-source prediction \
+  --mppm-dummy-t 0.0
+```
+
+Use `torchrun` unless `SiT/train.py` is also refactored to support a non-DDP single-process mode. The current script initializes `torch.distributed` unconditionally.
+
+Sampling CLI behavior for the first implementation:
+
+```text
+SiT/sample.py and SiT/sample_ddp.py should parse --backbone and --prediction distance_direction,
+but must fail clearly with NotImplementedError until sampler conversion exists.
+```
+
+Parser changes needed in `SiT/sample.py` and `SiT/sample_ddp.py`:
+
+- Keep `--model` choices for SiT backbones.
+- Add `--unet-arch` for UNet backbones.
+- Allow `--image-size 32` for CIFAR pixel-space sampling.
+- Build initial noise with representation-specific shape:
+  - ImageNet latent: `[B, 4, image_size / 8, image_size / 8]`
+  - CIFAR pixel: `[B, 3, 32, 32]`
+- Load/decode with the VAE only for `representation=latent`.
+
+Checkpoint/config behavior:
+
+- Save the selected distance/direction CLI values in checkpoints.
+- Require the same model-output flags when loading a checkpoint for sampling.
+- Do not infer distance/direction mode from tensor shape alone.
+- Update sampling checkpoint loading to handle both pretrained raw weight dictionaries and `train.py` checkpoint dictionaries. Training checkpoints are saved as `{"model": ..., "ema": ..., "opt": ..., "args": ...}`, while current standalone sampling code assumes `find_model()` returns a raw model `state_dict`.
+- Fix the existing resume ordering bug in `SiT/train.py`: create the optimizer before calling `opt.load_state_dict(state_dict["opt"])`, or move optimizer-state loading until after optimizer construction.
+
+Parser changes needed in `SiT/train.py`:
+
+- `--model` is currently restricted to `SiT_models.keys()`. Keep it for `--backbone sit`.
+- Add `--unet-arch`, with first supported value `cifar10`, for `--backbone unet`.
+- `--image-size` is currently restricted to `[256, 512]`. Allow `32` when `--dataset cifar10`.
+- `--num-classes` defaults to `1000` for ImageNet. Do not pass that default into the CIFAR UNet config. For the first unconditional CIFAR run, keep `UNetModel.num_classes=None` from the `"cifar10"` config and use empty `model_kwargs = {}`.
+- If class-conditional CIFAR is added later, add an explicit CIFAR class-conditioning flag and set `num_classes=10` in the UNet config. Do not represent unconditional CIFAR by trying to pass the string `"None"` through an integer `--num-classes` argument.
 
 ## Output Contract
 
-Use the existing patch grid. Do not add an extra patch.
+Use the existing spatial grid. For SiT, this means use the existing patch grid and do not add an extra patch. For UNet, this means use the existing convolutional output grid and only change the number of output channels.
 
 If `direction_head=true`, the output is:
 
@@ -132,13 +533,19 @@ distance/scalar field: [B, 1, H, W]
 combined output:        [B, C + 1, H, W]
 ```
 
-For the current SiT latent tensor setup with `in_channels=4`, this means:
+For the SiT/ImageNet latent setup with `in_channels=4`, this means:
 
 ```text
 [B, 5, H, W] = 4 vector channels + 1 scalar channel
 ```
 
-The number of patches stays the same:
+For the UNet/CIFAR pixel setup with `in_channels=3`, this means:
+
+```text
+[B, 4, H, W] = 3 vector channels + 1 scalar channel
+```
+
+For SiT, the number of patches stays the same:
 
 ```text
 num_patches = (H / patch_size) * (W / patch_size)
@@ -167,14 +574,40 @@ direction = - normalize(grad_x distance)
 
 For the distance-gradient source, define exactly which scalar is differentiated. The paper's MPPM distance `D_M(x)` is one scalar per point. If this implementation keeps a spatial distance field `[B, 1, H, W]`, the gradient direction needs a reduction such as `sum(d_pred)` or `mean(d_pred)` before autograd, or a later redesign to predict a global distance `[B, 1, 1, 1]` for gradient mode.
 
-## SiT Model Changes
+Phase 1 commits to:
 
-Add an explicit model output mode instead of reusing `learn_sigma`.
+```text
+distance target/prediction: [B, 1, H, W]
+direct direction normalization: channel-norm at each spatial position
+```
+
+The global-distance design and alternative direction normalizations are phase-2 ablations, not blockers for the first direct-direction implementation.
+
+## Backbone Model Changes
+
+The shared training code should consume a normalized model output object or tuple:
+
+```python
+dir_pred, d_pred = parse_distance_direction_output(
+    model_output,
+    in_channels=C,
+    direction_head=direction_head,
+)
+```
+
+Backbones may internally return a tuple `(dir_pred, d_pred)` or return one `[B, C + 1, H, W]` tensor that is split by a small adapter. Prefer using one adapter/helper so the loss code is identical for SiT and UNet.
+
+The existing SiT transport code expects tensors in `NCHW` layout. Keep the shared helpers in `NCHW` and use `mean_flat`-style reductions over all non-batch dimensions.
+
+### SiT Model Changes
+
+Add an explicit model output mode to `SiT/models.py` instead of reusing `learn_sigma`.
 
 Suggested constructor argument:
 
 ```python
 output_mode="standard"
+direction_head=True
 ```
 
 Supported values:
@@ -196,6 +629,22 @@ else:
     self.out_channels = in_channels * 2 if learn_sigma else in_channels
 ```
 
+Store these flags on the model:
+
+```python
+self.output_mode = output_mode
+self.direction_head = direction_head
+```
+
+In distance/direction mode, bypass the current `learn_sigma` chunking in `SiT.forward()`. The current code does:
+
+```python
+if self.learn_sigma:
+    x, _ = x.chunk(2, dim=1)
+```
+
+That behavior is only for standard velocity/noise/score outputs and would incorrectly drop the distance channel in distance/direction mode.
+
 If `direction_head=true`, in `SiT.forward()`, after `unpatchify()`:
 
 ```python
@@ -216,9 +665,112 @@ return distance
 
 For the standard path, preserve the existing tensor return behavior.
 
-## MPPM Loss Applied To Latents
+SiT/ImageNet settings:
 
-Important distinction: use the paper's MPPM loss structure, but evaluated in SiT/VAE latent space. Do not use the paper's LMPPM loss.
+```text
+dataset = ImageNet
+representation = VAE latents
+in_channels = 4
+out_channels = 5 when direction_head=true
+out_channels = 1 when direction_head=false
+```
+
+The patch grid is unchanged. Only the per-patch payload changes.
+
+### UNet Model Changes
+
+Add the same logical output mode to `UNet/models/unet.py`. `UNetModel` is a dataclass, so add fields such as:
+
+```python
+output_mode: str = "standard"
+direction_head: bool = True
+```
+
+The existing UNet already ends with a convolutional output layer:
+
+```python
+self.out = nn.Sequential(
+    normalization(ch),
+    nn.SiLU(),
+    zero_module(conv_nd(self.dims, input_ch, self.out_channels, 3, padding=1)),
+)
+```
+
+For `output_mode="distance_direction"`:
+
+```python
+data_channels = in_channels
+
+if output_mode == "distance_direction":
+    if direction_head:
+        self.out_channels = data_channels + 1
+    else:
+        self.out_channels = 1
+```
+
+Store the original data channel count before any input-channel expansion:
+
+```python
+self.data_channels = self.in_channels
+
+if self.with_fourier_features:
+    self.in_channels += 12
+```
+
+This matters because `UNetModel.__post_init__()` currently mutates `self.in_channels` when `with_fourier_features=true`. The distance/direction split must use the data channels (`3` for CIFAR), not the expanded model input channels.
+
+If `direction_head=true`, after the final output convolution:
+
+```python
+out = self.out(h)
+vector = out[:, :self.data_channels]
+distance = out[:, self.data_channels:]
+return vector, distance
+```
+
+If `direction_head=false`, return only:
+
+```python
+distance = self.out(h)
+return distance
+```
+
+UNet/CIFAR settings:
+
+```text
+dataset = CIFAR
+representation = image/pixel tensors
+in_channels = 3
+out_channels = 4 when direction_head=true
+out_channels = 1 when direction_head=false
+```
+
+Prefer adding these values from the shared backbone factory before calling `UNetModel(**config)`:
+
+```python
+"output_mode": "distance_direction",
+"direction_head": True,
+"ignore_time": True,
+```
+
+Do this with a copied config object:
+
+```python
+unet_config = dict(MODEL_CONFIGS[args.unet_arch])
+unet_config.update(
+    output_mode=output_mode,
+    direction_head=args.direction_head,
+    ignore_time=True,
+)
+```
+
+Do not mutate `MODEL_CONFIGS["cifar10"]` in place and do not bake distance/direction defaults into the normal `"cifar10"` config unless a separate dedicated config name is added. Plain `UNetModel(**MODEL_CONFIGS["cifar10"])` should keep its existing standard-output behavior.
+
+For discrete or embedded UNet variants, do not apply this output contract to token logits directly. Use it first for the continuous CIFAR image UNet. If a discrete CIFAR model is added later, it needs a separate design because logits over a vocabulary are not a projection vector in pixel space.
+
+## MPPM Loss Applied To The Active Representation
+
+Important distinction: use the paper's MPPM loss structure, but evaluate it in the active representation space for the selected backbone. Do not use the paper's LMPPM loss.
 
 In other words:
 
@@ -227,7 +779,9 @@ MPPM:  x -> x_star through distance + direction/projection consistency
 here:  xt -> x1     through distance + direction/projection consistency
 ```
 
-The latent tensor `xt` plays the role of the ambient MPPM point `x`, and the clean latent `x1` plays the role of the MPPM projection target `x_star`.
+The tensor `xt` plays the role of the ambient MPPM point `x`, and the clean tensor `x1` plays the role of the MPPM projection target `x_star`.
+
+For SiT/ImageNet, `xt` and `x1` are VAE latents. For UNet/CIFAR, `xt` and `x1` are image/pixel tensors.
 
 Original ambient MPPM loss terms:
 
@@ -246,23 +800,23 @@ x_i_shift = x_i - D_M(x_i) * normalized_gradient(D_M(x_i))
 x_i^* = G(F(x_i))
 ```
 
-Equivalent in this SiT latent setup:
+Equivalent in this shared training setup:
 
 ```text
-ambient MPPM x_i      -> latent xt
-ambient MPPM x_i^*    -> clean latent x1
+ambient MPPM x_i      -> xt
+ambient MPPM x_i^*    -> clean target x1
 D_M(x_i)              -> d_pred
 projection direction  -> direction
-latent shift          -> z_shift = xt + d_pred * direction
+projection shift      -> x_shift = xt + d_pred * direction
 ```
 
-Original loss vs. SiT latent equivalent:
+Original loss vs. shared representation equivalent:
 
 <table>
 <thead>
 <tr>
 <th>Original MPPM loss</th>
-<th>SiT latent equivalent</th>
+<th>Shared equivalent</th>
 <th>Status</th>
 </tr>
 </thead>
@@ -274,13 +828,13 @@ Original loss vs. SiT latent equivalent:
 </tr>
 <tr>
 <td><code>L2 = lambda_2 * sum ||x_i_clean - G(F(x_i_clean))||^2</code></td>
-<td>No SiT transport loss.</td>
-<td>Omit. The VAE is fixed; SiT does not train <code>F</code> or <code>G</code>.</td>
+<td>No transport/projection loss.</td>
+<td>Omit. SiT uses a fixed VAE and UNet/CIFAR uses no encoder or decoder.</td>
 </tr>
 <tr>
 <td><code>L3 = lambda_3 * sum |D_M(x_i)|^2</code> for <code>x_i in M</code></td>
 <td><code>L_boundary = lambda_boundary * ||d_pred(x1)||^2</code></td>
-<td>Optional later. Requires an extra clean-latent model call.</td>
+<td>Optional later. Requires an extra model call at the clean target point.</td>
 </tr>
 <tr>
 <td><code>L4 = lambda_4 * sum (D_M(x_i) - |D_M(x_i)|)^2</code></td>
@@ -289,7 +843,7 @@ Original loss vs. SiT latent equivalent:
 </tr>
 <tr>
 <td><code>L5 = lambda_5 * sum ||x_i_shift - x_i^*||^2</code></td>
-<td><code>L_shift = lambda_shift * ||z_shift - x1||^2</code><br><code>z_shift = xt + d_pred * direction</code></td>
+<td><code>L_shift = lambda_shift * ||x_shift - x1||^2</code><br><code>x_shift = xt + d_pred * direction</code></td>
 <td>Use in first implementation.</td>
 </tr>
 <tr>
@@ -311,9 +865,9 @@ This term is not a separate original MPPM term because ambient MPPM derives dire
 Given the existing transport training variables:
 
 ```text
-x0: noise latent
-x1: clean data latent
-xt: interpolated latent sampled along the path
+x0: noise sample in the active representation space
+x1: clean data sample in the active representation space
+xt: interpolated sample along the path
 ```
 
 define the projection residual:
@@ -325,7 +879,7 @@ r = x1 - xt
 Then define MPPM-style targets:
 
 ```python
-d_target = norm(r)
+d_target = torch.linalg.vector_norm(r, dim=1, keepdim=True)
 dir_target = r / (d_target + eps)
 ```
 
@@ -341,15 +895,31 @@ If `direction_head=true`, the model output contract is:
 
 ```python
 t_model = torch.full_like(t, mppm_dummy_t)
-dir_pred, d_pred = model(xt, t_model, y)
+dir_pred, d_pred = parse_distance_direction_output(
+    model(xt, t_model, **model_kwargs),
+    in_channels=xt.shape[1],
+    direction_head=True,
+)
 ```
 
 If `direction_head=false`, the model output contract is:
 
 ```python
 t_model = torch.full_like(t, mppm_dummy_t)
-d_pred = model(xt, t_model, y)
+d_pred = parse_distance_direction_output(
+    model(xt, t_model, **model_kwargs),
+    in_channels=xt.shape[1],
+    direction_head=False,
+)
 ```
+
+Use the backbone wrapper/factory so the shared loss can call both backbones through the same SiT-style interface:
+
+```python
+model_output = model(xt, t_model, **model_kwargs)
+```
+
+This matters because the current repo has different raw signatures: `SiT.forward(x, t, y)` receives labels as keyword arguments through `model_kwargs`, while `UNetModel.forward(x, timesteps, extra)` expects the `extra` mapping as the third positional argument. The `UNetBackboneAdapter` wrapper should hide that difference from `Transport.training_losses()`.
 
 The training direction is selected independently from the inference direction:
 
@@ -390,7 +960,7 @@ L = lambda_dist  * L_dist
   + lambda_shift * L_shift
 ```
 
-This is the SiT/transport analogue of the MPPM relation:
+This is the transport/projection analogue of the MPPM relation:
 
 ```text
 x_shift = x - D_M(x) * normalized_gradient(D_M(x))
@@ -413,7 +983,7 @@ Optional later MPPM boundary term:
 L_boundary = || d_pred(x1) ||^2
 ```
 
-This requires an extra model call at the clean latent point, so it can wait.
+This requires an extra model call at the clean target point, so it can wait.
 
 Do not add LMPPM-specific losses such as:
 
@@ -424,7 +994,7 @@ Do not add LMPPM-specific losses such as:
 - kernel-density consistency
 - autoencoder reconstruction of `G(z)`
 
-Those belong to the paper's LMPPM section, not to this SiT transport loss.
+Those belong to the paper's LMPPM section, not to this transport/projection loss.
 
 ## Step Size
 
@@ -451,7 +1021,7 @@ with:
 alpha + beta < 1
 ```
 
-For this SiT latent adaptation, keep `alpha` as a sampler/update hyperparameter:
+For this shared adaptation, keep `alpha` as a sampler/update hyperparameter:
 
 ```text
 x_next = xt + alpha * d_pred * direction
@@ -467,10 +1037,10 @@ Do not make `alpha` part of the model output in the first implementation.
 
 ## Time Conditioning
 
-The current SiT transport code samples a timestamp `t` and passes it into the model:
+The current transport-style training code samples a timestamp `t` and passes it into the model:
 
 ```text
-model(xt, t, y)
+model(xt, t, **model_kwargs)
 ```
 
 For MPPM mode, separate two uses of `t`:
@@ -490,7 +1060,7 @@ Therefore, for MPPM mode:
 time_conditioning = false
 ```
 
-This is required, not just preferred. Training still samples `t` to create different corrupted/interpolated latents `xt`, but the model predicts distance/direction from `xt` itself, without seeing `t`.
+This is required, not just preferred. Training still samples `t` to create different corrupted/interpolated tensors `xt`, but the model predicts distance/direction from `xt` itself, without seeing `t`.
 
 Implementation choice for the first version:
 
@@ -508,13 +1078,18 @@ model_output = model(xt, t_model, **model_kwargs)
 
 Do not pass the sampled transport time `t` to the model in MPPM mode.
 
-This keeps the SiT architecture unchanged while still satisfying the MPPM requirement that the model is not time-conditioned. The dummy value can remain configurable for ablations, but because it is constant it carries no per-sample time information.
+This keeps the existing backbone call signatures unchanged while still satisfying the MPPM requirement that the model is not time-conditioned. The dummy value can remain configurable for ablations, but because it is constant it carries no per-sample time information.
+
+Backbone-specific notes:
+
+- SiT should receive the dummy timestep through its existing timestep embedder.
+- UNet should either use `ignore_time=True` or receive the same dummy timestep. Prefer `ignore_time=True` for CIFAR MPPM runs if the existing config already supports it.
 
 A time-conditioned version can be run as a non-MPPM ablation, but it should not be called MPPM.
 
 ## Forward With CFG
 
-`forward_with_cfg()` currently assumes the model returns one tensor.
+SiT's `forward_with_cfg()` currently assumes the model returns one tensor. UNet/CIFAR may not use CFG in the same way, but any wrapper that assumes a tensor return must be updated if it calls a distance/direction model.
 
 For `distance_direction`, decide whether classifier-free guidance should apply to:
 
@@ -531,11 +1106,26 @@ leave distance unguided until experiments prove otherwise
 
 This keeps the scalar magnitude from being amplified unexpectedly.
 
+Codebase-specific warning: SiT's current `forward_with_cfg()` guides only the first three channels:
+
+```python
+eps, rest = model_out[:, :3], model_out[:, 3:]
+```
+
+For standard pretrained SiT sampling this is intentional. For `distance_direction` on ImageNet latents, the direction has `in_channels=4`, so decide explicitly whether to:
+
+- preserve the three-channel guidance quirk for compatibility experiments, or
+- guide all direction channels with `model_out[:, :self.in_channels]` and leave only the distance channel unguided.
+
+Do not accidentally treat the fourth direction channel as part of `rest`, because in distance/direction mode `rest` contains the scalar distance channel only after the direction split.
+
 If `sample_direction_source="distance_gradient"`, CFG should be treated carefully because guiding the distance output also changes its gradient field. The safest first pass is to disable CFG for this mode until the sampler behavior is understood.
+
+For UNet/CIFAR, disable CFG unless the CIFAR training setup is explicitly class-conditional and has an existing guidance path. Do not introduce new guidance behavior as part of the first distance/direction implementation.
 
 ## Transport Changes
 
-Add the enum in `transport/transport.py`:
+Add the enum in SiT's `transport/transport.py`:
 
 ```python
 class ModelType(enum.Enum):
@@ -548,9 +1138,19 @@ class ModelType(enum.Enum):
 Map the CLI string in `transport/__init__.py`:
 
 ```python
-elif prediction == "distance_direction":
+if prediction == "distance_direction":
     model_type = ModelType.DISTANCE_DIRECTION
+elif prediction == "noise":
+    model_type = ModelType.NOISE
+elif prediction == "score":
+    model_type = ModelType.SCORE
+elif prediction == "velocity":
+    model_type = ModelType.VELOCITY
+else:
+    raise ValueError(f"Unknown prediction type: {prediction}")
 ```
+
+Do not leave the current fallback behavior where any non-`noise`/`score` value silently becomes velocity.
 
 Expose the choice in `train_utils.py`:
 
@@ -558,11 +1158,70 @@ Expose the choice in `train_utils.py`:
 choices=["velocity", "score", "noise", "distance_direction"]
 ```
 
+Also add parser options for the shared backbone/data controls in `SiT/train_utils.py` or a neighboring parser helper:
+
+```python
+--backbone        choices: sit | unet
+--dataset         choices: imagenet | cifar10
+--representation  choices: latent | pixel
+```
+
+Then add the new distance/direction controls, with first-version defaults:
+
+```python
+--direction-head           default: true
+--train-direction-source   default: "prediction"
+--sample-direction-source  default: "prediction"
+--mppm-dummy-t             default: 0.0
+--lambda-dist              default: 1.0
+--lambda-dir               default: 1.0
+--lambda-shift             default: 1.0
+```
+
+For `--direction-head`, use either paired argparse flags or an explicit string/bool parser. A plain `store_true` flag has the wrong default shape for this plan because the first experiment wants `direction_head=true`:
+
+```python
+group.add_argument("--direction-head", dest="direction_head", action="store_true", default=True)
+group.add_argument("--no-direction-head", dest="direction_head", action="store_false")
+```
+
+Thread those options into `create_transport(...)` and then into `Transport(...)`, or store them in a small config object passed to `Transport.training_losses()`.
+
+Handle `DISTANCE_DIRECTION` epsilon defaults explicitly in `create_transport(...)`. Do not let it accidentally inherit the score/noise epsilon branch just because it is not velocity.
+
+Recommended phase-1 behavior:
+
+```python
+if model_type == ModelType.DISTANCE_DIRECTION:
+    if path_type == PathType.VP:
+        train_eps = 1e-5 if train_eps is None else train_eps
+        sample_eps = 1e-3 if sample_eps is None else sample_eps
+    else:
+        train_eps = 0 if train_eps is None else train_eps
+        sample_eps = 0 if sample_eps is None else sample_eps
+```
+
+For the first direct-direction experiment, use `PathType.LINEAR` with `train_eps=0` and `sample_eps=0` unless an explicit ablation changes them. The distance/direction training loss does not divide by `t`, `1 - t`, `sigma_t`, or `alpha_t`, so the score/noise endpoint guard is not automatically needed.
+
 Add an explicit training branch in:
 
 - `Transport.training_losses()`
 
-This branch should compute the MPPM-on-latents distance, direction, and shift losses described above. The predicted direction is normalized before use, so no separate unit-norm loss is needed.
+This branch should compute the shared distance, direction, and shift losses described above. The predicted direction is normalized before use, so no separate unit-norm loss is needed.
+
+In the current `Transport.training_losses()` implementation, the model is called and the standard tensor shape assertion runs before the `ModelType` branch:
+
+```python
+model_output = model(xt, t, **model_kwargs)
+B, *_, C = xt.shape
+assert model_output.size() == (B, *xt.size()[1:-1], C)
+```
+
+Move the `DISTANCE_DIRECTION` branch before this assertion, because the distance/direction model may return a tuple and, when returned as a tensor, has `C + 1` channels rather than `C`.
+
+For UNet/CIFAR, use the same `Transport.training_losses()` branch through the `UNetBackboneAdapter` wrapper. Do not add a separate UNet diffusion loss path unless the shared engine proves impossible to keep clean.
+
+Before adding placeholder sampler branches, or in the same patch, update `SiT/train.py` so distance/direction training does not construct `Sampler(transport)` at startup. `Sampler.__init__()` calls `transport.get_drift()` and `transport.get_score()` immediately, so a placeholder `NotImplementedError` branch will otherwise stop training before the first loss step.
 
 Add placeholder branches in:
 
@@ -577,27 +1236,138 @@ raise NotImplementedError("distance_direction prediction is not implemented yet"
 
 That lets training be developed separately from ODE/SDE sampling and prevents silently running incorrect sampler math.
 
-## Training Script Changes
-
-When `args.prediction == "distance_direction"`, instantiate SiT with:
+Because `SiT/train.py` currently constructs `transport_sampler = Sampler(transport)` before the training loop, distance/direction training must use one of these setups:
 
 ```python
-output_mode="distance_direction"
+transport_sampler = None
+if args.prediction != "distance_direction":
+    transport_sampler = Sampler(transport)
 ```
 
-Otherwise keep the existing default model behavior.
+or delay `Sampler(transport)` construction until the sample block. This guard is required before sampler placeholders are allowed to raise.
 
-Also update checkpoint/config handling so the selected output mode is recoverable when resuming or sampling.
+## Training Script Changes
+
+Extend `SiT/train.py` into the shared training engine. It should select a backbone, dataset adapter, and representation adapter from CLI flags.
+
+Model factory:
+
+```python
+output_mode = "distance_direction" if args.prediction == "distance_direction" else "standard"
+
+if args.backbone == "sit":
+    model = SiT_models[args.model](
+        input_size=latent_size,
+        num_classes=args.num_classes,
+        output_mode=output_mode,
+        direction_head=args.direction_head,
+    )
+elif args.backbone == "unet":
+    unet = UNetModel(
+        **unet_config,
+        output_mode=output_mode,
+        direction_head=args.direction_head,
+        ignore_time=True,
+    )
+    model = UNetBackboneAdapter(unet)
+else:
+    raise ValueError(f"Unknown backbone: {args.backbone}")
+```
+
+For non-distance/direction predictions, `output_mode="standard"` and the selected backbone should keep its standard tensor return behavior.
+
+Parser updates:
+
+- Keep existing `--model` choices for SiT backbones.
+- Add `--unet-arch` for UNet backbones, initially `choices=["cifar10"]`.
+- Allow `--image-size 32` when `args.dataset == "cifar10"`.
+- Validate `args.backbone`, `args.dataset`, and `args.representation` together after parsing instead of trying to encode every cross-product in argparse choices.
+
+Current SiT/ImageNet assumptions to split by representation:
+
+- The current `assert args.image_size % 8 == 0` is a VAE-latent requirement. Apply it only when `args.representation == "latent"`.
+- `latent_size = args.image_size // 8` is only for VAE-latent runs. Pixel-space CIFAR should use `input_size=args.image_size` where needed and should not create latent-shaped tensors.
+- `vae = AutoencoderKL.from_pretrained(...)` is only needed for `representation=latent`.
+- The current pre-loop sample setup creates `zs = torch.randn(n, 4, latent_size, latent_size, ...)`; make that representation-aware or skip it entirely while distance/direction sampling is unimplemented.
+- The current experiment name uses `args.model`; use `args.model` for `backbone=sit` and `args.unet_arch` for `backbone=unet`.
+- The current pre-loop CFG setup uses `args.cfg_scale > 1.0` and selects `ema.forward_with_cfg`. `UNetBackboneAdapter` does not have `forward_with_cfg`, and distance/direction sampling is not implemented yet. For `backbone=unet` or `prediction=distance_direction`, force `use_cfg=False` for the training-time sample setup or skip the setup entirely until sampling support exists.
+
+Representation adapter:
+
+```python
+if args.representation == "latent":
+    x1 = vae.encode(images).latent_dist.sample().mul_(0.18215)
+elif args.representation == "pixel":
+    x1 = images
+else:
+    raise ValueError(f"Unknown representation: {args.representation}")
+```
+
+Valid first-pass combinations:
+
+```text
+backbone=sit,  dataset=imagenet, representation=latent, in_channels=4
+backbone=unet, dataset=cifar10,  representation=pixel,  in_channels=3
+```
+
+Data adapter:
+
+- Keep the existing ImageNet `ImageFolder` path for `dataset=imagenet`.
+- Add a CIFAR loader path for `dataset=cifar10`, for example `torchvision.datasets.CIFAR10`.
+- Normalize CIFAR images to `[-1, 1]`, matching the image range used by the ImageNet data path before VAE encoding. Do not VAE-encode CIFAR.
+- For unconditional CIFAR, use empty `model_kwargs = {}`.
+- For class-conditional CIFAR later, use `model_kwargs = dict(y=y)` and let `UNetBackboneAdapter` translate labels to `extra["label"]`.
+
+DDP/data-loader notes:
+
+- The current training script uses DDP unconditionally. Keep `DistributedSampler` for CIFAR if the shared engine remains DDP-only.
+- If a quick CIFAR single-GPU/debug path is desired, add an explicit non-DDP mode as a separate refactor. Do not accidentally call `dist.init_process_group("nccl")` from a plain `python train.py` launch.
+
+For SiT/ImageNet, keep the existing VAE path. Do not route CIFAR through the VAE.
+
+For UNet/CIFAR, do not add a separate `UNet/train_cifar_distance_direction.py` unless the shared engine becomes too awkward. The first design should let `SiT/train.py` run CIFAR with `--backbone unet --dataset cifar10 --representation pixel`.
+
+Also update checkpoint/config handling so the selected backbone, dataset, representation, output mode, and distance/direction flags are recoverable when resuming or sampling.
+
+While touching resume support, fix the existing optimizer-state ordering in `SiT/train.py`: the current script calls `opt.load_state_dict(...)` before `opt` is created. Build the model, create the optimizer, then load model/EMA/optimizer state in that order.
 
 ## Sampling Script Changes
 
-Sampling currently expects the model function to return a tensor matching `x`.
+`SiT/sample.py`, `SiT/sample_ddp.py`, and the sample block inside `SiT/train.py` become the shared sampling engine. They currently expect the model function to return a tensor matching `x`.
+
+Both standalone SiT sampling scripts currently instantiate only the SiT transformer:
+
+```python
+model = SiT_models[args.model](
+    input_size=latent_size,
+    num_classes=args.num_classes,
+    learn_sigma=learn_sigma,
+)
+```
+
+Update them to use the same backbone factory as training. When `args.prediction == "distance_direction"`, they must pass the same `backbone`, `representation`, `output_mode`, and `direction_head` settings that were used for training before loading the checkpoint.
+
+When loading checkpoints in `SiT/sample.py` and `SiT/sample_ddp.py`, normalize the checkpoint object first:
+
+```python
+state = find_model(ckpt_path)
+if isinstance(state, dict) and "model" in state:
+    checkpoint_args = state.get("args")
+    use_ema = getattr(args, "use_ema", True)
+    state_dict = state["ema"] if use_ema and "ema" in state else state["model"]
+else:
+    checkpoint_args = None
+    state_dict = state
+```
+
+Use `checkpoint_args` to validate backbone/output-mode compatibility when present. Add an explicit `--use-ema` / `--no-use-ema` sampling flag if both raw and EMA training weights need to be selectable. Do not silently instantiate a standard SiT and load a distance/direction checkpoint into it.
 
 For the first logical pass:
 
-- allow the CLI to parse `--prediction distance_direction`
+- allow the CLI to parse `--backbone` and `--prediction distance_direction`
 - create the transport successfully
-- fail clearly at sampler conversion with `NotImplementedError`
+- skip training-time sample generation for `distance_direction`, or fail clearly before constructing `Sampler`
+- fail clearly at sampler conversion with `NotImplementedError` in standalone sampling scripts
 
 Later, when computation is added, sampling will need a conversion from:
 
@@ -613,31 +1383,127 @@ and possibly:
 
 depending on ODE/SDE mode.
 
-## Open Design Decisions
+If `sample_direction_source="distance_gradient"` is implemented, the sampling path cannot stay under global no-grad mode. `SiT/sample.py`, `SiT/sample_ddp.py`, and the training-time sample block currently disable gradients around sampling; gradient-direction sampling must use a scoped `torch.enable_grad()`, mark the current sample tensor with `requires_grad_(True)`, reduce the spatial distance field to a scalar per batch item before `autograd.grad`, and then detach the update before the next step. Disable CFG for this mode until the distance-gradient behavior is validated.
 
-Before implementing the math, decide:
+Keep sampler support explicit per backbone:
+
+- SiT/ImageNet sampling updates VAE latents and then decodes through the fixed VAE.
+- UNet/CIFAR sampling updates normalized image/pixel tensors directly and then de-normalizes from `[-1, 1]` for saving/evaluation.
+
+## Later Design Decisions
+
+Phase 1 already fixes these choices:
+
+- Distance is a spatial scalar field `[B, 1, H, W]`.
+- Direct direction predictions are normalized by channel norm at each spatial position.
+- Shared helpers live in a root-level `mppm/` package, with either explicit root `PYTHONPATH` when launching from `SiT/` or a small local shim.
+- UNet imports use package-relative imports under `UNet/`, not a top-level `models` package.
+
+After the first direct-direction implementation works, decide:
 
 - Should `distance` be constrained positive with `softplus`, `exp`, or no constraint?
 - Should phase-2 training support `train_direction_source="distance_gradient"` and `"both"` despite the second-order-gradient cost?
-- If direction is predicted directly, should it be normalized per element, per spatial position, or globally per sample?
-- Should the scalar be `[B, 1, H, W]` or `[B, C, H, W]`?
 - Should CFG affect distance, direction, or only the reconstructed vector field?
-- Should the clean-latent boundary term `L_boundary = ||d_pred(x1)||^2` be worth the extra model call?
-- What default sampler step size `alpha` should be used for the latent projection update?
+- Should the clean-target boundary term `L_boundary = ||d_pred(x1)||^2` be worth the extra model call?
+- What default sampler step size `alpha` should be used for the projection update?
 - Should `mppm_dummy_t` stay fixed at `0.0`, or should ablations test constants like `0.5` and `1.0`?
 - Should sampler drift use the reconstructed projection vector directly, or convert it back to a transport velocity for each path type?
+- Should SiT/ImageNet and UNet/CIFAR share the same distance normalization, or should each representation space get its own scale calibration?
+
+## Test Plan
+
+Add focused tests before running expensive training. This repo does not currently have a visible test tree, so create one at the repository root:
+
+```text
+tests/
+  test_distance_direction_helpers.py
+  test_sit_distance_direction.py
+  test_unet_distance_direction.py
+```
+
+Shared helper tests:
+
+- `parse_distance_direction_output()` splits `[B, C + 1, H, W]` into `[B, C, H, W]` and `[B, 1, H, W]`.
+- `parse_distance_direction_output()` accepts tuple output `(direction, distance)`.
+- `normalize_direction()` produces unit channel-norm directions up to `eps`.
+- `make_projection_targets()` returns zero distance when `xt == x1`.
+- `make_projection_targets()` returns direction matching `normalize(x1 - xt)`.
+- `distance_direction_loss()` returns per-sample losses with shape `[B]`, matching the existing `mean_flat` convention.
+- `distance_direction_loss()` gives near-zero loss when predictions equal the constructed targets.
+- `distance_direction_loss()` keeps gradients flowing to `dir_pred` and `d_pred`.
+
+SiT model tests:
+
+- A tiny SiT instantiated from `SiT/models.py` with `output_mode="distance_direction"` and `direction_head=true` returns `(direction, distance)`.
+- For `in_channels=4`, SiT returns direction shape `[B, 4, H, W]` and distance shape `[B, 1, H, W]`.
+- With `direction_head=false`, SiT returns only `[B, 1, H, W]`.
+- Standard SiT mode still returns the original tensor shape and still honors `learn_sigma`.
+- `forward_with_cfg()` either raises a clear error for distance/direction mode or handles `(direction, distance)` without treating the fourth latent direction channel as distance.
+
+SiT transport tests:
+
+- `create_transport(prediction="distance_direction", ...)` maps to `ModelType.DISTANCE_DIRECTION`.
+- Unknown `prediction` strings raise `ValueError` instead of silently becoming velocity.
+- `Transport.training_losses()` reaches the distance/direction branch before the standard tensor shape assertion.
+- Distance/direction training loss can run with a dummy model returning `[B, C + 1, H, W]`.
+- Distance/direction training loss can run with a `UNetBackboneAdapter` wrapper on CIFAR-shaped pixel tensors.
+- `Transport.get_drift()` and `Transport.get_score()` raise the planned `NotImplementedError` for distance/direction.
+- `SiT/train.py` does not construct `Sampler(transport)` at startup when `args.prediction == "distance_direction"`.
+- Resume logic in `SiT/train.py` creates `opt` before loading `state_dict["opt"]`.
+
+UNet model tests:
+
+- `UNetModel` from `UNet/models/unet.py` accepts `output_mode="distance_direction"` and `direction_head=true`.
+- For the `"cifar10"` continuous config, UNet returns direction shape `[B, 3, 32, 32]` and distance shape `[B, 1, 32, 32]`.
+- With `direction_head=false`, UNet returns only `[B, 1, 32, 32]`.
+- If `with_fourier_features=true`, output splitting still uses `data_channels=3`, not the expanded input channel count.
+- `UNetBackboneAdapter` accepts the SiT-style call `model(x, t, y=None)` and forwards to `UNetModel(x, t, extra)`.
+- `DiscreteUNetModel` is not accidentally treated as a continuous projection model.
+
+Backbone/data factory tests:
+
+- `--backbone sit --dataset imagenet --representation latent` builds a SiT backbone and VAE-latent data path.
+- `--backbone unet --dataset cifar10 --representation pixel` builds a `UNetBackboneAdapter` and pixel data path.
+- Invalid combinations, such as `--backbone unet --representation latent`, fail with a clear error.
+
+Import/path tests:
+
+- The shared helper module can be imported from the repository root.
+- The shared helper module can be imported by SiT code when SiT scripts are launched the way the README shows, or the required `PYTHONPATH`/shim behavior is documented and tested.
+- The `UNetBackboneAdapter` wrapper can import `UNetModel` and the CIFAR config without importing SiT transformer internals.
+- The documented UNet import strategy does not collide with SiT's top-level `models.py`.
+- If package-relative UNet imports are chosen, `UNet/models/model_configs.py` and `UNet/models/discrete_unet.py` no longer depend on a top-level `models` package.
+- If package-relative UNet imports are chosen, `UNet/models/unet.py` imports `.nn` instead of top-level `models.nn`.
+
+Training shell tests:
+
+- `backbone=unet, dataset=cifar10, representation=pixel` does not instantiate the VAE.
+- `backbone=unet, dataset=cifar10, representation=pixel` does not create latent-shaped `[B, 4, 4, 4]` sample noise for `image_size=32`.
+- `backbone=unet` or `prediction=distance_direction` does not require `ema.forward_with_cfg` during training startup.
+- CIFAR runs either launch under `torchrun` or use an explicit tested non-DDP path.
+- Future `sample_direction_source="distance_gradient"` sampling runs inside a scoped gradient-enabled block even if the surrounding script uses no-grad mode.
 
 ## Implementation Order
 
-1. Add `ModelType.DISTANCE_DIRECTION`.
-2. Add CLI support for `--prediction distance_direction`.
-3. Add `direction_head`, `train_direction_source`, and `sample_direction_source` options.
-4. Add `output_mode` to `SiT`.
-5. Ensure MPPM mode does not condition on `t`; use a constant dummy timestep or skip the timestep embedder.
-6. Make SiT output `(vector, distance)` or `distance` depending on the direction source.
-7. Update `forward_with_cfg()` to handle tuple outputs and/or distance-only output.
-8. Add the first implementation MPPM-on-latents distance/direction/shift training loss with `train_direction_source="prediction"` only.
-9. Add placeholder `NotImplementedError` branches in sampler drift/score conversion.
-10. Wire `train.py`, `sample.py`, and `sample_ddp.py` to select the new model output mode.
-11. Add shape/unit tests for the model output and loss terms.
-12. Add the actual sampler conversion later.
+1. Add CLI support for `--backbone`, `--dataset`, `--representation`, and `--prediction distance_direction`.
+2. Add `direction_head`, `train_direction_source`, and `sample_direction_source` options.
+3. Fix `SiT/train.py` resume ordering so optimizer state is loaded only after optimizer construction.
+4. Update `SiT/train.py` so distance/direction training does not construct `Sampler(transport)` until sampler conversion exists.
+5. Add `ModelType.DISTANCE_DIRECTION`.
+6. Add placeholder `NotImplementedError` branches in sampler drift/score conversion.
+7. Add a shared output parser/helper for `(direction, distance)` outputs.
+8. Add the first implementation shared distance/direction/shift loss with `train_direction_source="prediction"` only.
+9. Add `output_mode` to SiT and make SiT output `(vector, distance)` or `distance`.
+10. Resolve UNet import/package strategy with package-relative imports and `__init__.py` files.
+11. Add `output_mode` to the continuous CIFAR UNet and make UNet output `(vector, distance)` or `distance`.
+12. Add `UNetBackboneAdapter` so UNet matches the SiT-style backbone call interface.
+13. Add a backbone factory used by `SiT/train.py`, `SiT/sample.py`, and `SiT/sample_ddp.py`.
+14. Add dataset/representation adapters for ImageNet latents and CIFAR pixels.
+15. Split VAE-only assumptions in `SiT/train.py` and sampling scripts from pixel-space CIFAR behavior.
+16. Split CFG/sample-setup assumptions so UNet and distance/direction training do not require `forward_with_cfg`.
+17. Ensure MPPM mode does not condition on sampled `t`; use a constant dummy timestep or skip/zero the timestep embedder.
+18. Update SiT `forward_with_cfg()` and the UNet wrapper to handle tuple outputs and/or distance-only output.
+19. Wire SiT training/sampling scripts to select the backbone, dataset, representation, and output mode.
+20. Add shape/unit tests for the shared loss and both backbone output adapters.
+21. Add the actual sampler conversion later, keeping latent-space and pixel-space postprocessing explicit.
+22. When adding `sample_direction_source="distance_gradient"`, add scoped gradient-enabled sampling tests before enabling the mode by default.

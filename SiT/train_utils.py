@@ -6,10 +6,35 @@ def none_or_str(value):
 def parse_transport_args(parser):
     group = parser.add_argument_group("Transport arguments")
     group.add_argument("--path-type", type=str, default="Linear", choices=["Linear", "GVP", "VP"])
-    group.add_argument("--prediction", type=str, default="velocity", choices=["velocity", "score", "noise"])
+    group.add_argument("--prediction", type=str, default="velocity", choices=["velocity", "score", "noise", "distance_direction"])
     group.add_argument("--loss-weight", type=none_or_str, default=None, choices=[None, "velocity", "likelihood"])
     group.add_argument("--sample-eps", type=float)
     group.add_argument("--train-eps", type=float)
+    group.add_argument("--direction-head", dest="direction_head", action="store_true", default=True)
+    group.add_argument("--no-direction-head", dest="direction_head", action="store_false")
+    group.add_argument(
+        "--train-direction-source",
+        type=str,
+        default="prediction",
+        choices=["prediction", "distance_gradient", "both"],
+    )
+    group.add_argument(
+        "--sample-direction-source",
+        type=str,
+        default="prediction",
+        choices=["prediction", "distance_gradient"],
+    )
+    group.add_argument("--mppm-dummy-t", type=float, default=0.0)
+    group.add_argument("--lambda-dist", type=float, default=1.0)
+    group.add_argument("--lambda-dir", type=float, default=1.0)
+    group.add_argument("--lambda-shift", type=float, default=1.0)
+
+def parse_backbone_args(parser):
+    group = parser.add_argument_group("Backbone/data arguments")
+    group.add_argument("--backbone", type=str, default="sit", choices=["sit", "unet"])
+    group.add_argument("--dataset", type=str, default="imagenet", choices=["imagenet", "cifar10"])
+    group.add_argument("--representation", type=str, default="latent", choices=["latent", "pixel"])
+    group.add_argument("--unet-arch", type=str, default="cifar10", choices=["cifar10"])
 
 def parse_ode_args(parser):
     group = parser.add_argument_group("ODE arguments")

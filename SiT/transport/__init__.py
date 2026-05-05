@@ -6,6 +6,13 @@ def create_transport(
     loss_weight=None,
     train_eps=None,
     sample_eps=None,
+    direction_head=True,
+    train_direction_source="prediction",
+    sample_direction_source="prediction",
+    mppm_dummy_t=0.0,
+    lambda_dist=1.0,
+    lambda_dir=1.0,
+    lambda_shift=1.0,
 ):
     """function for creating Transport object
     **Note**: model prediction defaults to velocity
@@ -19,12 +26,15 @@ def create_transport(
     - sample_eps: small epsilon for avoiding instability during sampling
     """
 
-    if prediction == "noise":
-        model_type = ModelType.NOISE
-    elif prediction == "score":
-        model_type = ModelType.SCORE
-    else:
-        model_type = ModelType.VELOCITY
+    prediction_choice = {
+        "noise": ModelType.NOISE,
+        "score": ModelType.SCORE,
+        "velocity": ModelType.VELOCITY,
+        "distance_direction": ModelType.DISTANCE_DIRECTION,
+    }
+    if prediction not in prediction_choice:
+        raise ValueError(f"Unknown prediction type: {prediction}")
+    model_type = prediction_choice[prediction]
 
     if loss_weight == "velocity":
         loss_type = WeightType.VELOCITY
@@ -39,15 +49,24 @@ def create_transport(
         "VP": PathType.VP,
     }
 
+    if path_type not in path_choice:
+        raise ValueError(f"Unknown path type: {path_type}")
     path_type = path_choice[path_type]
 
-    if (path_type in [PathType.VP]):
+    if model_type == ModelType.DISTANCE_DIRECTION:
+        if path_type in [PathType.VP]:
+            train_eps = 1e-5 if train_eps is None else train_eps
+            sample_eps = 1e-3 if sample_eps is None else sample_eps
+        else:
+            train_eps = 0 if train_eps is None else train_eps
+            sample_eps = 0 if sample_eps is None else sample_eps
+    elif (path_type in [PathType.VP]):
         train_eps_new = 1e-5 if train_eps is None else train_eps
-        sample_eps_new = 1e-3 if train_eps is None else sample_eps
+        sample_eps_new = 1e-3 if sample_eps is None else sample_eps
         train_eps, sample_eps = train_eps_new, sample_eps_new
     elif (path_type in [PathType.GVP, PathType.LINEAR] and model_type != ModelType.VELOCITY):
         train_eps_new = 1e-3 if train_eps is None else train_eps
-        sample_eps_new = 1e-3 if train_eps is None else sample_eps
+        sample_eps_new = 1e-3 if sample_eps is None else sample_eps
         train_eps, sample_eps = train_eps_new, sample_eps_new
     else: # velocity & [GVP, LINEAR] is stable everywhere
         train_eps = 0
@@ -60,6 +79,13 @@ def create_transport(
         loss_type=loss_type,
         train_eps=train_eps,
         sample_eps=sample_eps,
+        direction_head=direction_head,
+        train_direction_source=train_direction_source,
+        sample_direction_source=sample_direction_source,
+        mppm_dummy_t=mppm_dummy_t,
+        lambda_dist=lambda_dist,
+        lambda_dir=lambda_dir,
+        lambda_shift=lambda_shift,
     )
     
     return state

@@ -5,9 +5,9 @@
 # LICENSE file in the root directory of this source tree.
 from typing import Union
 
-from models.discrete_unet import DiscreteUNetModel
-from models.ema import EMA
-from models.unet import UNetModel
+from .discrete_unet import DiscreteUNetModel
+from .ema import EMA
+from .unet import UNetModel
 
 MODEL_CONFIGS = {
     "imagenet": {

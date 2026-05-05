@@ -155,11 +155,20 @@ class SiT(nn.Module):
         class_dropout_prob=0.1,
         num_classes=1000,
         learn_sigma=True,
+        output_mode="standard",
+        direction_head=True,
     ):
         super().__init__()
+        if output_mode not in {"standard", "distance_direction"}:
+            raise ValueError(f"Unknown output_mode: {output_mode}")
         self.learn_sigma = learn_sigma
+        self.output_mode = output_mode
+        self.direction_head = direction_head
         self.in_channels = in_channels
-        self.out_channels = in_channels * 2 if learn_sigma else in_channels
+        if output_mode == "distance_direction":
+            self.out_channels = in_channels + 1 if direction_head else 1
+        else:
+            self.out_channels = in_channels * 2 if learn_sigma else in_channels
         self.patch_size = patch_size
         self.num_heads = num_heads
 
@@ -242,6 +251,12 @@ class SiT(nn.Module):
             x = block(x, c)                      # (N, T, D)
         x = self.final_layer(x, c)                # (N, T, patch_size ** 2 * out_channels)
         x = self.unpatchify(x)                   # (N, out_channels, H, W)
+        if self.output_mode == "distance_direction":
+            if self.direction_head:
+                vector = x[:, :self.in_channels]
+                distance = x[:, self.in_channels:]
+                return vector, distance
+            return x
         if self.learn_sigma:
             x, _ = x.chunk(2, dim=1)
         return x
@@ -250,6 +265,8 @@ class SiT(nn.Module):
         """
         Forward pass of SiT, but also batches the unconSiTional forward pass for classifier-free guidance.
         """
+        if self.output_mode == "distance_direction":
+            raise NotImplementedError("CFG sampling for distance_direction prediction is not implemented yet")
         # https://github.com/openai/glide-text2im/blob/main/notebooks/text2im.ipynb
         half = x[: len(x) // 2]
         combined = torch.cat([half, half], dim=0)

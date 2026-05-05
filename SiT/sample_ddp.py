@@ -14,7 +14,7 @@ from models import SiT_models
 from download import find_model
 from transport import create_transport, Sampler
 from diffusers.models import AutoencoderKL
-from train_utils import parse_ode_args, parse_sde_args, parse_transport_args
+from train_utils import parse_backbone_args, parse_ode_args, parse_sde_args, parse_transport_args
 from tqdm import tqdm
 import os
 from PIL import Image
@@ -22,6 +22,12 @@ import numpy as np
 import math
 import argparse
 import sys
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if REPO_ROOT not in sys.path:
+    sys.path.append(REPO_ROOT)
+
+from mppm.backbones import build_backbone, validate_backbone_args, validate_checkpoint_args
 
 
 def create_npz_from_sample_folder(sample_dir, num=50_000):
@@ -41,6 +47,20 @@ def create_npz_from_sample_folder(sample_dir, num=50_000):
     return npz_path
 
 
+def load_sample_state(ckpt_path, *, use_ema=True):
+    if os.path.isfile(ckpt_path):
+        state = torch.load(ckpt_path, map_location=lambda storage, loc: storage)
+    else:
+        state = find_model(ckpt_path)
+    if isinstance(state, dict) and "model" in state:
+        checkpoint_args = state.get("args")
+        state_dict = state["ema"] if use_ema and "ema" in state else state["model"]
+    else:
+        checkpoint_args = None
+        state_dict = state
+    return state_dict, checkpoint_args
+
+
 def main(mode, args):
     """
     Run sampling.
@@ -48,6 +68,7 @@ def main(mode, args):
     torch.backends.cuda.matmul.allow_tf32 = args.tf32  # True: fast but may lead to some small numerical differences
     assert torch.cuda.is_available(), "Sampling with DDP requires at least one GPU. sample.py supports CPU-only usage"
     torch.set_grad_enabled(False)
+    validate_backbone_args(args)
 
     # Setup DDP:
     dist.init_process_group("nccl")
@@ -57,6 +78,25 @@ def main(mode, args):
     torch.manual_seed(seed)
     torch.cuda.set_device(device)
     print(f"Starting rank={rank}, seed={seed}, world_size={dist.get_world_size()}.")
+
+    transport = create_transport(
+        args.path_type,
+        args.prediction,
+        args.loss_weight,
+        args.train_eps,
+        args.sample_eps,
+        direction_head=args.direction_head,
+        train_direction_source=args.train_direction_source,
+        sample_direction_source=args.sample_direction_source,
+        mppm_dummy_t=args.mppm_dummy_t,
+        lambda_dist=args.lambda_dist,
+        lambda_dir=args.lambda_dir,
+        lambda_shift=args.lambda_shift,
+    )
+    if args.prediction == "distance_direction":
+        raise NotImplementedError("distance_direction sampling is not implemented yet")
+    if args.backbone != "sit" or args.representation != "latent":
+        raise NotImplementedError("Only SiT latent-space sampling is implemented")
 
     if args.ckpt is None:
         assert args.model == "SiT-XL/2", "Only SiT-XL/2 models are available for auto-download."
@@ -69,25 +109,13 @@ def main(mode, args):
 
     # Load model:
     latent_size = args.image_size // 8
-    model = SiT_models[args.model](
-        input_size=latent_size,
-        num_classes=args.num_classes,
-        learn_sigma=learn_sigma,
-    ).to(device)
+    model = build_backbone(args, SiT_models=SiT_models, latent_size=latent_size, learn_sigma=learn_sigma).to(device)
     # Auto-download a pre-trained model or load a custom SiT checkpoint from train.py:
     ckpt_path = args.ckpt or f"SiT-XL-2-{args.image_size}x{args.image_size}.pt"
-    state_dict = find_model(ckpt_path)
+    state_dict, checkpoint_args = load_sample_state(ckpt_path, use_ema=args.use_ema)
+    validate_checkpoint_args(args, checkpoint_args)
     model.load_state_dict(state_dict)
     model.eval()  # important!
-    
-    
-    transport = create_transport(
-        args.path_type,
-        args.prediction,
-        args.loss_weight,
-        args.train_eps,
-        args.sample_eps
-    )
     sampler = Sampler(transport)
     if mode == "ODE":
         if args.likelihood:
@@ -211,16 +239,18 @@ if __name__ == "__main__":
     parser.add_argument("--sample-dir", type=str, default="samples")
     parser.add_argument("--per-proc-batch-size", type=int, default=4)
     parser.add_argument("--num-fid-samples", type=int, default=50_000)
-    parser.add_argument("--image-size", type=int, choices=[256, 512], default=256)
+    parser.add_argument("--image-size", type=int, choices=[32, 256, 512], default=256)
     parser.add_argument("--num-classes", type=int, default=1000)
     parser.add_argument("--cfg-scale",  type=float, default=1.0)
     parser.add_argument("--num-sampling-steps", type=int, default=250)
     parser.add_argument("--global-seed", type=int, default=0)
     parser.add_argument("--tf32", action=argparse.BooleanOptionalAction, default=True,
                         help="By default, use TF32 matmuls. This massively accelerates sampling on Ampere GPUs.")
+    parser.add_argument("--use-ema", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--ckpt", type=str, default=None,
                         help="Optional path to a SiT checkpoint (default: auto-download a pre-trained SiT-XL/2 model).")
 
+    parse_backbone_args(parser)
     parse_transport_args(parser)
     if mode == "ODE":
         parse_ode_args(parser)

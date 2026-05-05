@@ -12,7 +12,7 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
-from torchvision.datasets import ImageFolder
+from torchvision.datasets import CIFAR10, ImageFolder
 from torchvision import transforms
 import numpy as np
 from collections import OrderedDict
@@ -23,12 +23,17 @@ from time import time
 import argparse
 import logging
 import os
+import sys
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if REPO_ROOT not in sys.path:
+    sys.path.append(REPO_ROOT)
 
 from models import SiT_models
-from download import find_model
 from transport import create_transport, Sampler
 from diffusers.models import AutoencoderKL
-from train_utils import parse_transport_args
+from train_utils import parse_backbone_args, parse_transport_args
+from mppm.backbones import build_backbone, validate_backbone_args, validate_checkpoint_args
 import wandb_utils
 
 
@@ -103,6 +108,51 @@ def center_crop_arr(pil_image, image_size):
     return Image.fromarray(arr[crop_y: crop_y + image_size, crop_x: crop_x + image_size])
 
 
+def load_training_checkpoint(ckpt_path):
+    checkpoint = torch.load(ckpt_path, map_location=lambda storage, loc: storage)
+    if isinstance(checkpoint, dict) and "model" in checkpoint:
+        return checkpoint
+    return {"model": checkpoint}
+
+
+def build_dataset(args, rank):
+    if args.dataset == "imagenet":
+        transform = transforms.Compose([
+            transforms.Lambda(lambda pil_image: center_crop_arr(pil_image, args.image_size)),
+            transforms.RandomHorizontalFlip(),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True)
+        ])
+        return ImageFolder(args.data_path, transform=transform)
+
+    if args.dataset == "cifar10":
+        transform = transforms.Compose([
+            transforms.RandomHorizontalFlip(),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True)
+        ])
+        if rank == 0:
+            CIFAR10(args.data_path, train=True, download=True)
+        dist.barrier()
+        return CIFAR10(args.data_path, train=True, download=False, transform=transform)
+
+    raise ValueError(f"Unknown dataset: {args.dataset}")
+
+
+def prepare_representation(images, vae, args):
+    if args.representation == "latent":
+        return vae.encode(images).latent_dist.sample().mul_(0.18215)
+    if args.representation == "pixel":
+        return images
+    raise ValueError(f"Unknown representation: {args.representation}")
+
+
+def model_kwargs_for_batch(args, labels):
+    if args.backbone == "sit":
+        return dict(y=labels)
+    return {}
+
+
 #################################################################################
 #                                  Training Loop                                #
 #################################################################################
@@ -112,6 +162,7 @@ def main(args):
     Trains a new SiT model.
     """
     assert torch.cuda.is_available(), "Training currently requires at least one GPU."
+    validate_backbone_args(args)
 
     # Setup DDP:
     dist.init_process_group("nccl")
@@ -128,40 +179,43 @@ def main(args):
     if rank == 0:
         os.makedirs(args.results_dir, exist_ok=True)  # Make results folder (holds all experiment subfolders)
         experiment_index = len(glob(f"{args.results_dir}/*"))
-        model_string_name = args.model.replace("/", "-")  # e.g., SiT-XL/2 --> SiT-XL-2 (for naming folders)
+        model_name = args.model if args.backbone == "sit" else args.unet_arch
+        model_string_name = model_name.replace("/", "-")  # e.g., SiT-XL/2 --> SiT-XL-2
         experiment_name = f"{experiment_index:03d}-{model_string_name}-" \
-                        f"{args.path_type}-{args.prediction}-{args.loss_weight}"
+                        f"{args.backbone}-{args.dataset}-{args.path_type}-{args.prediction}-{args.loss_weight}"
         experiment_dir = f"{args.results_dir}/{experiment_name}"  # Create an experiment folder
         checkpoint_dir = f"{experiment_dir}/checkpoints"  # Stores saved model checkpoints
         os.makedirs(checkpoint_dir, exist_ok=True)
         logger = create_logger(experiment_dir)
         logger.info(f"Experiment directory created at {experiment_dir}")
 
-        entity = os.environ["ENTITY"]
-        project = os.environ["PROJECT"]
         if args.wandb:
+            entity = os.environ["ENTITY"]
+            project = os.environ["PROJECT"]
             wandb_utils.initialize(args, entity, experiment_name, project)
     else:
         logger = create_logger(None)
 
     # Create model:
-    assert args.image_size % 8 == 0, "Image size must be divisible by 8 (for the VAE encoder)."
-    latent_size = args.image_size // 8
-    model = SiT_models[args.model](
-        input_size=latent_size,
-        num_classes=args.num_classes
-    )
+    if args.representation == "latent":
+        assert args.image_size % 8 == 0, "Image size must be divisible by 8 (for the VAE encoder)."
+        latent_size = args.image_size // 8
+    else:
+        latent_size = None
+        assert args.image_size == 32, "The first pixel-space CIFAR setup expects --image-size 32."
+
+    model = build_backbone(args, SiT_models=SiT_models, latent_size=latent_size)
 
     # Note that parameter initialization is done within the SiT constructor
     ema = deepcopy(model).to(device)  # Create an EMA of the model for use after training
 
+    checkpoint = None
     if args.ckpt is not None:
-        ckpt_path = args.ckpt
-        state_dict = find_model(ckpt_path)
-        model.load_state_dict(state_dict["model"])
-        ema.load_state_dict(state_dict["ema"])
-        opt.load_state_dict(state_dict["opt"])
-        args = state_dict["args"]
+        checkpoint = load_training_checkpoint(args.ckpt)
+        validate_checkpoint_args(args, checkpoint.get("args"))
+        model.load_state_dict(checkpoint["model"])
+        if "ema" in checkpoint:
+            ema.load_state_dict(checkpoint["ema"])
 
     requires_grad(ema, False)
     
@@ -171,23 +225,28 @@ def main(args):
         args.prediction,
         args.loss_weight,
         args.train_eps,
-        args.sample_eps
+        args.sample_eps,
+        direction_head=args.direction_head,
+        train_direction_source=args.train_direction_source,
+        sample_direction_source=args.sample_direction_source,
+        mppm_dummy_t=args.mppm_dummy_t,
+        lambda_dist=args.lambda_dist,
+        lambda_dir=args.lambda_dir,
+        lambda_shift=args.lambda_shift,
     )  # default: velocity; 
-    transport_sampler = Sampler(transport)
-    vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-{args.vae}").to(device)
-    logger.info(f"SiT Parameters: {sum(p.numel() for p in model.parameters()):,}")
+    transport_sampler = None if args.prediction == "distance_direction" else Sampler(transport)
+    vae = None
+    if args.representation == "latent":
+        vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-{args.vae}").to(device)
+    logger.info(f"Model Parameters: {sum(p.numel() for p in model.parameters()):,}")
 
     # Setup optimizer (we used default Adam betas=(0.9, 0.999) and a constant learning rate of 1e-4 in our paper):
     opt = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=0)
+    if checkpoint is not None and "opt" in checkpoint:
+        opt.load_state_dict(checkpoint["opt"])
 
     # Setup data:
-    transform = transforms.Compose([
-        transforms.Lambda(lambda pil_image: center_crop_arr(pil_image, args.image_size)),
-        transforms.RandomHorizontalFlip(),
-        transforms.ToTensor(),
-        transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True)
-    ])
-    dataset = ImageFolder(args.data_path, transform=transform)
+    dataset = build_dataset(args, rank)
     sampler = DistributedSampler(
         dataset,
         num_replicas=dist.get_world_size(),
@@ -217,23 +276,34 @@ def main(args):
     running_loss = 0
     start_time = time()
 
-    # Labels to condition the model with (feel free to change):
-    ys = torch.randint(1000, size=(local_batch_size,), device=device)
-    use_cfg = args.cfg_scale > 1.0
-    # Create sampling noise:
-    n = ys.size(0)
-    zs = torch.randn(n, 4, latent_size, latent_size, device=device)
+    can_sample_during_training = (
+        transport_sampler is not None
+        and args.backbone == "sit"
+        and args.representation == "latent"
+    )
+    if can_sample_during_training:
+        # Labels to condition the model with (feel free to change):
+        ys = torch.randint(1000, size=(local_batch_size,), device=device)
+        use_cfg = args.cfg_scale > 1.0
+        # Create sampling noise:
+        n = ys.size(0)
+        zs = torch.randn(n, 4, latent_size, latent_size, device=device)
 
-    # Setup classifier-free guidance:
-    if use_cfg:
-        zs = torch.cat([zs, zs], 0)
-        y_null = torch.tensor([1000] * n, device=device)
-        ys = torch.cat([ys, y_null], 0)
-        sample_model_kwargs = dict(y=ys, cfg_scale=args.cfg_scale)
-        model_fn = ema.forward_with_cfg
+        # Setup classifier-free guidance:
+        if use_cfg:
+            zs = torch.cat([zs, zs], 0)
+            y_null = torch.tensor([1000] * n, device=device)
+            ys = torch.cat([ys, y_null], 0)
+            sample_model_kwargs = dict(y=ys, cfg_scale=args.cfg_scale)
+            model_fn = ema.forward_with_cfg
+        else:
+            sample_model_kwargs = dict(y=ys)
+            model_fn = ema.forward
     else:
-        sample_model_kwargs = dict(y=ys)
-        model_fn = ema.forward
+        use_cfg = False
+        zs = None
+        sample_model_kwargs = {}
+        model_fn = None
 
     logger.info(f"Training for {args.epochs} epochs...")
     for epoch in range(args.epochs):
@@ -243,9 +313,8 @@ def main(args):
             x = x.to(device)
             y = y.to(device)
             with torch.no_grad():
-                # Map input images to latent space + normalize latents:
-                x = vae.encode(x).latent_dist.sample().mul_(0.18215)
-            model_kwargs = dict(y=y)
+                x = prepare_representation(x, vae, args)
+            model_kwargs = model_kwargs_for_batch(args, y)
             loss_dict = transport.training_losses(model, x, model_kwargs)
             loss = loss_dict["loss"].mean()
             opt.zero_grad()
@@ -291,7 +360,7 @@ def main(args):
                     logger.info(f"Saved checkpoint to {checkpoint_path}")
                 dist.barrier()
             
-            if train_steps % args.sample_every == 0 and train_steps > 0:
+            if can_sample_during_training and train_steps % args.sample_every == 0 and train_steps > 0:
                 logger.info("Generating EMA samples...")
                 with torch.no_grad():
                     sample_fn = transport_sampler.sample_ode() # default to ode sampling
@@ -321,7 +390,7 @@ if __name__ == "__main__":
     parser.add_argument("--data-path", type=str, required=True)
     parser.add_argument("--results-dir", type=str, default="results")
     parser.add_argument("--model", type=str, choices=list(SiT_models.keys()), default="SiT-XL/2")
-    parser.add_argument("--image-size", type=int, choices=[256, 512], default=256)
+    parser.add_argument("--image-size", type=int, choices=[32, 256, 512], default=256)
     parser.add_argument("--num-classes", type=int, default=1000)
     parser.add_argument("--epochs", type=int, default=1400)
     parser.add_argument("--global-batch-size", type=int, default=256)
@@ -336,6 +405,7 @@ if __name__ == "__main__":
     parser.add_argument("--ckpt", type=str, default=None,
                         help="Optional path to a custom SiT checkpoint")
 
+    parse_backbone_args(parser)
     parse_transport_args(parser)
     args = parser.parse_args()
     main(args)

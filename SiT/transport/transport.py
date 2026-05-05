@@ -3,10 +3,23 @@ import numpy as np
 import logging
 
 import enum
+import os
+import sys
 
 from . import path
 from .utils import EasyDict, log_state, mean_flat
 from .integrators import ode, sde
+
+
+def _load_distance_direction_helpers():
+    try:
+        from mppm.distance_direction import distance_direction_loss, make_dummy_t
+    except ModuleNotFoundError:
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        if repo_root not in sys.path:
+            sys.path.append(repo_root)
+        from mppm.distance_direction import distance_direction_loss, make_dummy_t
+    return distance_direction_loss, make_dummy_t
 
 class ModelType(enum.Enum):
     """
@@ -16,6 +29,7 @@ class ModelType(enum.Enum):
     NOISE = enum.auto()  # the model predicts epsilon
     SCORE = enum.auto()  # the model predicts \nabla \log p(x)
     VELOCITY = enum.auto()  # the model predicts v(x)
+    DISTANCE_DIRECTION = enum.auto()  # the model predicts distance and direction
 
 class PathType(enum.Enum):
     """
@@ -46,6 +60,13 @@ class Transport:
         loss_type,
         train_eps,
         sample_eps,
+        direction_head=True,
+        train_direction_source="prediction",
+        sample_direction_source="prediction",
+        mppm_dummy_t=0.0,
+        lambda_dist=1.0,
+        lambda_dir=1.0,
+        lambda_shift=1.0,
     ):
         path_options = {
             PathType.LINEAR: path.ICPlan,
@@ -58,6 +79,13 @@ class Transport:
         self.path_sampler = path_options[path_type]()
         self.train_eps = train_eps
         self.sample_eps = sample_eps
+        self.direction_head = direction_head
+        self.train_direction_source = train_direction_source
+        self.sample_direction_source = sample_direction_source
+        self.mppm_dummy_t = mppm_dummy_t
+        self.lambda_dist = lambda_dist
+        self.lambda_dir = lambda_dir
+        self.lambda_shift = lambda_shift
 
     def prior_logp(self, z):
         '''
@@ -130,6 +158,30 @@ class Transport:
         
         t, x0, x1 = self.sample(x1)
         t, xt, ut = self.path_sampler.plan(t, x0, x1)
+        if self.model_type == ModelType.DISTANCE_DIRECTION:
+            distance_direction_loss, make_dummy_t = _load_distance_direction_helpers()
+            if self.train_direction_source != "prediction":
+                raise NotImplementedError(
+                    "distance_direction phase 1 supports only "
+                    "train_direction_source='prediction'; gradient and both modes "
+                    "are not implemented yet"
+                )
+            t_model = make_dummy_t(t, self.mppm_dummy_t)
+            model_output = model(xt, t_model, **model_kwargs)
+            terms = distance_direction_loss(
+                model_output,
+                xt,
+                x1,
+                in_channels=xt.shape[1],
+                direction_head=self.direction_head,
+                train_direction_source=self.train_direction_source,
+                lambda_dist=self.lambda_dist,
+                lambda_dir=self.lambda_dir,
+                lambda_shift=self.lambda_shift,
+            )
+            terms["pred"] = model_output
+            return terms
+
         model_output = model(xt, t, **model_kwargs)
         B, *_, C = xt.shape
         assert model_output.size() == (B, *xt.size()[1:-1], C)
@@ -162,6 +214,11 @@ class Transport:
         self
     ):
         """member function for obtaining the drift of the probability flow ODE"""
+        if self.model_type == ModelType.DISTANCE_DIRECTION:
+            raise NotImplementedError(
+                "distance_direction sampling drift is not implemented in phase 1"
+            )
+
         def score_ode(x, t, model, **model_kwargs):
             drift_mean, drift_var = self.path_sampler.compute_drift(x, t)
             model_output = model(x, t, **model_kwargs)
@@ -198,6 +255,11 @@ class Transport:
     ):
         """member function for obtaining score of 
             x_t = alpha_t * x + sigma_t * eps"""
+        if self.model_type == ModelType.DISTANCE_DIRECTION:
+            raise NotImplementedError(
+                "distance_direction score conversion is not implemented in phase 1"
+            )
+
         if self.model_type == ModelType.NOISE:
             score_fn = lambda x, t, model, **kwargs: model(x, t, **kwargs) / -self.path_sampler.compute_sigma_t(path.expand_t_like_x(t, x))[0]
         elif self.model_type == ModelType.SCORE:
