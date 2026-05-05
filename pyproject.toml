@@ -1,0 +1,21 @@
+[project]
+name = "mppm-sit"
+version = "0.1.0"
+description = "PyTorch implementation of Scalable Interpolant Transformers"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = [
+    "accelerate",
+    "diffusers",
+    "numpy",
+    "pillow",
+    "timm",
+    "torch>=1.13",
+    "torchdiffeq",
+    "torchvision",
+    "tqdm",
+    "wandb",
+]
+
+[tool.uv]
+package = false
