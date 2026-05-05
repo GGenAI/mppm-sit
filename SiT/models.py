@@ -266,7 +266,15 @@ class SiT(nn.Module):
         Forward pass of SiT, but also batches the unconSiTional forward pass for classifier-free guidance.
         """
         if self.output_mode == "distance_direction":
-            raise NotImplementedError("CFG sampling for distance_direction prediction is not implemented yet")
+            if not self.direction_head:
+                raise NotImplementedError("distance-only classifier-free guidance is not implemented")
+            half = x[: len(x) // 2]
+            combined = torch.cat([half, half], dim=0)
+            direction, distance = self.forward(combined, t, y)
+            cond_direction, uncond_direction = torch.split(direction, len(direction) // 2, dim=0)
+            guided_direction = uncond_direction + cfg_scale * (cond_direction - uncond_direction)
+            direction = torch.cat([guided_direction, guided_direction], dim=0)
+            return direction, distance
         # https://github.com/openai/glide-text2im/blob/main/notebooks/text2im.ipynb
         half = x[: len(x) // 2]
         combined = torch.cat([half, half], dim=0)

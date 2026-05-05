@@ -14,6 +14,7 @@ from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 from torchvision.datasets import CIFAR10, ImageFolder
 from torchvision import transforms
+from torchvision.utils import save_image
 import numpy as np
 from collections import OrderedDict
 from PIL import Image
@@ -34,6 +35,8 @@ from transport import create_transport, Sampler
 from diffusers.models import AutoencoderKL
 from train_utils import parse_backbone_args, parse_transport_args
 from mppm.backbones import build_backbone, validate_backbone_args, validate_checkpoint_args
+from mppm.distance_direction import make_dummy_t
+from mppm.visualization import build_projection_preview, projection_preview_grid_tensor
 import wandb_utils
 
 
@@ -109,7 +112,7 @@ def center_crop_arr(pil_image, image_size):
 
 
 def load_training_checkpoint(ckpt_path):
-    checkpoint = torch.load(ckpt_path, map_location=lambda storage, loc: storage)
+    checkpoint = torch.load(ckpt_path, map_location=lambda storage, loc: storage, weights_only=False)
     if isinstance(checkpoint, dict) and "model" in checkpoint:
         return checkpoint
     return {"model": checkpoint}
@@ -150,7 +153,56 @@ def prepare_representation(images, vae, args):
 def model_kwargs_for_batch(args, labels):
     if args.backbone == "sit":
         return dict(y=labels)
+    if args.backbone == "unet" and getattr(args, "cifar_class_conditional", False):
+        return dict(y=labels)
     return {}
+
+
+def save_projection_preview(model, transport, x1, model_kwargs, args, preview_dir, train_steps):
+    t, x0, x1 = transport.sample(x1)
+    t, xt, _ = transport.path_sampler.plan(t, x0, x1)
+    t_model = make_dummy_t(t, args.mppm_dummy_t)
+
+    if args.sample_direction_source == "distance_gradient":
+        with torch.enable_grad():
+            xt = xt.detach().requires_grad_(True)
+            model_output = model(xt, t_model, **model_kwargs)
+            preview = build_projection_preview(
+                model_output,
+                xt,
+                x1,
+                count=args.preview_count,
+                direction_head=args.direction_head,
+                direction_source=args.sample_direction_source,
+                distance_parameterization=args.distance_parameterization,
+                distance_scale=args.distance_scale,
+                gradient_reduction=args.distance_gradient_reduction,
+            )
+    else:
+        with torch.no_grad():
+            model_output = model(xt, t_model, **model_kwargs)
+            preview = build_projection_preview(
+                model_output,
+                xt,
+                x1,
+                count=args.preview_count,
+                direction_head=args.direction_head,
+                direction_source=args.sample_direction_source,
+                distance_parameterization=args.distance_parameterization,
+                distance_scale=args.distance_scale,
+                gradient_reduction=args.distance_gradient_reduction,
+            )
+    grid_tensor = projection_preview_grid_tensor(preview)
+    preview_count = preview["xt"].shape[0]
+    path = f"{preview_dir}/projection_preview_{train_steps:07d}.png"
+    save_image(
+        grid_tensor,
+        path,
+        nrow=preview_count,
+        normalize=True,
+        value_range=(-1, 1),
+    )
+    return path
 
 
 #################################################################################
@@ -185,7 +237,9 @@ def main(args):
                         f"{args.backbone}-{args.dataset}-{args.path_type}-{args.prediction}-{args.loss_weight}"
         experiment_dir = f"{args.results_dir}/{experiment_name}"  # Create an experiment folder
         checkpoint_dir = f"{experiment_dir}/checkpoints"  # Stores saved model checkpoints
+        preview_dir = f"{experiment_dir}/previews"
         os.makedirs(checkpoint_dir, exist_ok=True)
+        os.makedirs(preview_dir, exist_ok=True)
         logger = create_logger(experiment_dir)
         logger.info(f"Experiment directory created at {experiment_dir}")
 
@@ -195,6 +249,7 @@ def main(args):
             wandb_utils.initialize(args, entity, experiment_name, project)
     else:
         logger = create_logger(None)
+        preview_dir = None
 
     # Create model:
     if args.representation == "latent":
@@ -230,11 +285,16 @@ def main(args):
         train_direction_source=args.train_direction_source,
         sample_direction_source=args.sample_direction_source,
         mppm_dummy_t=args.mppm_dummy_t,
+        mppm_alpha=args.mppm_alpha,
         lambda_dist=args.lambda_dist,
         lambda_dir=args.lambda_dir,
         lambda_shift=args.lambda_shift,
-    )  # default: velocity; 
-    transport_sampler = None if args.prediction == "distance_direction" else Sampler(transport)
+        lambda_boundary=args.lambda_boundary,
+        distance_parameterization=args.distance_parameterization,
+        distance_scale=args.distance_scale,
+        distance_gradient_reduction=args.distance_gradient_reduction,
+    )  # default: velocity;
+    transport_sampler = Sampler(transport)
     vae = None
     if args.representation == "latent":
         vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-{args.vae}").to(device)
@@ -285,6 +345,9 @@ def main(args):
         # Labels to condition the model with (feel free to change):
         ys = torch.randint(1000, size=(local_batch_size,), device=device)
         use_cfg = args.cfg_scale > 1.0
+        if args.prediction == "distance_direction" and args.sample_direction_source == "distance_gradient":
+            use_cfg = False
+            logger.info("Training-time CFG samples disabled for distance-gradient sampling.")
         # Create sampling noise:
         n = ys.size(0)
         zs = torch.randn(n, 4, latent_size, latent_size, device=device)
@@ -304,6 +367,27 @@ def main(args):
         zs = None
         sample_model_kwargs = {}
         model_fn = None
+
+    can_save_projection_previews = (
+        args.preview_every > 0
+        and args.preview_count > 0
+        and args.prediction == "distance_direction"
+        and args.representation == "pixel"
+    )
+    if args.preview_every > 0 and not can_save_projection_previews:
+        if args.preview_count <= 0:
+            logger.info("Projection previews skipped: --preview-count must be positive.")
+        elif args.prediction != "distance_direction":
+            logger.info("Projection previews skipped: --preview-every is only used with distance_direction.")
+        elif args.representation == "latent":
+            logger.info(
+                "Projection previews skipped for latent representation; safe VAE decoding is not wired for previews."
+            )
+        else:
+            logger.info(
+                "Projection previews skipped for representation=%s; only CIFAR pixel-space previews are supported.",
+                args.representation,
+            )
 
     logger.info(f"Training for {args.epochs} epochs...")
     for epoch in range(args.epochs):
@@ -326,6 +410,25 @@ def main(args):
             running_loss += loss.item()
             log_steps += 1
             train_steps += 1
+            if (
+                can_save_projection_previews
+                and train_steps % args.preview_every == 0
+                and rank == 0
+            ):
+                was_training = ema.training
+                ema.eval()
+                preview_path = save_projection_preview(
+                    ema,
+                    transport,
+                    x,
+                    model_kwargs,
+                    args,
+                    preview_dir,
+                    train_steps,
+                )
+                if was_training:
+                    ema.train()
+                logger.info(f"Saved projection preview to {preview_path}")
             if train_steps % args.log_every == 0:
                 # Measure training speed:
                 torch.cuda.synchronize()
@@ -400,6 +503,8 @@ if __name__ == "__main__":
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--ckpt-every", type=int, default=50_000)
     parser.add_argument("--sample-every", type=int, default=10_000)
+    parser.add_argument("--preview-every", type=int, default=0)
+    parser.add_argument("--preview-count", type=int, default=8)
     parser.add_argument("--cfg-scale", type=float, default=4.0)
     parser.add_argument("--wandb", action="store_true")
     parser.add_argument("--ckpt", type=str, default=None,

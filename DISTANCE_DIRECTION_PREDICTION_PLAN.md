@@ -22,47 +22,60 @@ training direction:  predicted direction | distance-gradient direction | both
 inference direction: predicted direction | distance-gradient direction
 ```
 
-This plan covers the logical API/model changes, the backbone interface, and the first shared MPPM-style training loss. Exact loss weights, distance positivity/scale calibration, default sampler step size, and sampler conversions should be added later.
+This plan covers the logical API/model changes, the backbone interface, the shared MPPM-style training loss, and ODE projection sampling. Loss weights, distance positivity/scale calibration, and projection step size are exposed as CLI flags.
 
 ## Implementation Status (2026-05-05)
 
-Phase 1 direct-direction training is implemented in this checkout.
+All direct projection phases in this plan are implemented in this checkout for the shared ODE projection path.
 
 Implemented:
 
-- Shared MPPM helper package `mppm/` with output parsing, direction normalization, target construction, dummy-time creation, and direct distance/direction/shift loss.
+- Shared MPPM helper package `mppm/` with output parsing, direction normalization, target construction, dummy-time creation, distance parameterization/scaling, projection-vector construction, and distance/direction/shift loss.
 - `ModelType.DISTANCE_DIRECTION` in the SiT transport layer, with a training-loss branch that runs before the standard tensor shape assertion.
 - Constant dummy timestep conditioning for MPPM mode via `--mppm-dummy-t`.
-- Phase-1 loss support for `train_direction_source="prediction"` with explicit `NotImplementedError` guards for gradient and both modes.
-- Explicit sampler guards: distance/direction ODE/SDE conversion is not implemented and fails clearly instead of silently using velocity/score logic.
+- Training support for `train_direction_source="prediction"`, `"distance_gradient"`, and `"both"`. Gradient-derived direction mode uses second-order gradients by design.
+- Optional distance positivity and scale calibration through `--distance-parameterization {none,softplus}` and `--distance-scale`.
+- Optional clean-target boundary loss through `--lambda-boundary`.
+- ODE projection sampling for `sample_direction_source="prediction"` and `"distance_gradient"`, with `--mppm-alpha` as the projection drift/update scale.
+- Scoped gradient-enabled sampling for `sample_direction_source="distance_gradient"` even when the outer sampling script runs under no-grad mode.
+- Explicit SDE/likelihood guards for distance/direction mode. The plan does not define a valid distance/direction-to-score conversion, so these paths fail clearly instead of silently using an invalid score.
 - SiT `output_mode="distance_direction"` with `(direction, distance)` or distance-only outputs, while preserving standard `learn_sigma` behavior.
+- SiT distance/direction classifier-free guidance for direct prediction sampling, guiding the direction tuple output while leaving distance unguided.
 - Continuous UNet `output_mode="distance_direction"` with data-channel-aware output splitting.
+- Optional class-conditional CIFAR through `--cifar-class-conditional`, including UNet adapter label plumbing and direction-only CFG for class-conditional distance/direction outputs.
 - Package-relative UNet imports under `UNet/` to avoid the `models` module-name collision with `SiT/models.py`.
 - Shared backbone/data CLI flags for `--backbone`, `--dataset`, `--representation`, and `--unet-arch`.
 - CIFAR10 pixel-space training path through `SiT/train.py`, without VAE loading or VAE encoding.
-- Checkpoint argument validation for backbone, dataset, representation, prediction mode, and `direction_head`.
-- Focused tests for helpers, SiT output mode, UNet output mode, and transport loss dispatch.
+- CIFAR pixel-space sampling path through `SiT/sample.py` and `SiT/sample_ddp.py`, saving normalized image tensors directly without loading a VAE.
+- Projection previews during CIFAR pixel training through `--preview-every` and `--preview-count`.
+- Checkpoint argument validation for backbone, dataset, representation, prediction mode, `direction_head`, `distance_parameterization`, `distance_scale`, and CIFAR class-conditioning.
+- Focused tests for helpers, SiT output mode, UNet output mode, CFG tuple handling, transport loss dispatch, ODE sampler conversion, gradient-source sampling, and previews.
 
 Current validation:
 
 ```bash
 /home/sz_dev/mppm-sit/.venv/bin/python -m unittest discover -s tests -v
+/home/sz_dev/mppm-sit/.venv/bin/python -m py_compile \
+  SiT/sample.py SiT/sample_ddp.py SiT/train.py \
+  SiT/transport/transport.py SiT/transport/__init__.py \
+  mppm/backbones.py mppm/distance_direction.py mppm/visualization.py SiT/models.py
 /home/sz_dev/mppm-sit/.venv/bin/python -m compileall mppm SiT UNet tests
-/home/sz_dev/mppm-sit/.venv/bin/python SiT/sample.py ODE \
-  --prediction distance_direction \
+/home/sz_dev/mppm-sit/.venv/bin/python /home/sz_dev/mppm-sit/SiT/sample.py ODE \
+  --ckpt /data/cloudnn/ShaiZucker/mppm-dist-data/tmp/dd_cifar_unet_smoke.pt \
   --backbone unet \
   --dataset cifar10 \
   --representation pixel \
-  --image-size 32
+  --image-size 32 \
+  --prediction distance_direction \
+  --cfg-scale 1.0 \
+  --sample-batch-size 1 \
+  --num-sampling-steps 2 \
+  --sampling-method Euler
 ```
 
-Expected result for the sampling smoke test:
+ODE sampler smoke tests were also run for direct predicted direction and distance-gradient direction.
 
-```text
-NotImplementedError: distance_direction sampling is not implemented yet
-```
-
-Ready next experiment:
+Ready CIFAR training experiment:
 
 ```bash
 cd /home/sz_dev/mppm-sit/SiT
@@ -77,19 +90,65 @@ torchrun --standalone --nnodes=1 --nproc_per_node=1 train.py \
   --prediction distance_direction \
   --direction-head \
   --train-direction-source prediction \
+  --sample-direction-source prediction \
   --mppm-dummy-t 0.0 \
+  --mppm-alpha 1.0 \
+  --distance-parameterization none \
+  --distance-scale 1.0 \
   --global-batch-size 128 \
-  --num-workers 4
+  --num-workers 4 \
+  --preview-every 1000 \
+  --preview-count 8
 ```
 
-Still not implemented:
+## Following The CIFAR Experiment
 
-- Distance/direction sampler conversion.
-- `sample_direction_source="distance_gradient"` sampling.
-- `train_direction_source="distance_gradient"` and `"both"` training.
-- Distance positivity parameterization or scale calibration.
-- Clean-target boundary loss `L_boundary`.
-- Class-conditional CIFAR and CIFAR guidance behavior.
+Use the rank-0 projection preview grids as the main visual signal during CIFAR distance/direction training.
+
+Enable previews with:
+
+```bash
+--preview-every 1000 \
+--preview-count 8
+```
+
+Preview PNGs are written under:
+
+```text
+<results-dir>/<experiment>/previews/projection_preview_<step>.png
+```
+
+Each preview image is a three-row grid:
+
+```text
+row 1: xt       interpolated/noisy input sampled by the transport path
+row 2: x_shift  one predicted projection update, xt + d_pred * direction
+row 3: x1       clean CIFAR target
+```
+
+Healthy early progress means `x_shift` becomes less noise-like than `xt` and begins moving toward the structure and color distribution of `x1`. If `x_shift` stays identical to `xt`, explodes/saturates, or collapses to a constant color while scalar loss improves, inspect `distance_scale`, `distance_parameterization`, `mppm_alpha`, and the balance between `lambda_dist`, `lambda_dir`, and `lambda_shift`.
+
+Loss logs remain the numerical tracking path. For CIFAR/DD, projection previews are the first visual tracking path; full generation grids should be produced from checkpoints with `sample.py ODE` after training has made visible progress.
+
+After a checkpoint exists, CIFAR ODE sampling can run with:
+
+```bash
+cd /home/sz_dev/mppm-sit/SiT
+python sample.py ODE \
+  --ckpt /data/cloudnn/ShaiZucker/mppm-dist-data/results/<experiment>/checkpoints/<step>.pt \
+  --backbone unet \
+  --dataset cifar10 \
+  --representation pixel \
+  --image-size 32 \
+  --prediction distance_direction \
+  --cfg-scale 1.0 \
+  --sampling-method Euler \
+  --num-sampling-steps 50
+```
+
+Explicit non-goal still guarded:
+
+- Distance/direction SDE and likelihood sampling, because this plan does not define a mathematically valid distance/direction-to-score conversion.
 
 ## Scope: MPPM, Not LMPPM
 
@@ -270,7 +329,7 @@ This lets `Transport.training_losses()` call both backbones the same way:
 model_output = model(xt, t_model, **model_kwargs)
 ```
 
-For unconditional CIFAR, `model_kwargs` can be empty. For class-conditional CIFAR later, pass labels through the same `y` keyword and let the wrapper translate it to UNet's `extra["label"]`.
+For unconditional CIFAR, `model_kwargs` can be empty. For class-conditional CIFAR, pass labels through the same `y` keyword and let the wrapper translate it to UNet's `extra["label"]`.
 
 In this checkout, the relevant code lives in:
 
@@ -378,7 +437,7 @@ train_direction_source = "prediction"
 sample_direction_source = "prediction"
 ```
 
-First implementation should train only the direct direction head. Do not train with `train_direction_source="distance_gradient"` or `"both"` until the direct-prediction version works.
+The recommended first experiment still uses the direct direction head because it is cheaper and easier to debug.
 
 Then test:
 
@@ -386,9 +445,9 @@ Then test:
 sample_direction_source = "distance_gradient"
 ```
 
-only after confirming that the learned distance field has useful gradients.
+after confirming that the learned distance field has useful gradients.
 
-Gradient-based training is phase 2. If `dir_from_gradient` is used inside `L_dir` or `L_shift`, backpropagation requires second-order gradients through the backbone because the loss depends on the input-gradient of the predicted distance. This can be expensive in memory and compute, so keep it out of the first implementation.
+Gradient-based training is implemented. If `dir_from_gradient` is used inside `L_dir` or `L_shift`, backpropagation requires second-order gradients through the backbone because the loss depends on the input-gradient of the predicted distance. This can be expensive in memory and compute, so use it deliberately.
 
 ## CLI Contract
 
@@ -430,9 +489,17 @@ Distance/direction flags:
 --train-direction-source prediction
 --sample-direction-source prediction
 --mppm-dummy-t 0.0
+--mppm-alpha 1.0
 --lambda-dist 1.0
 --lambda-dir 1.0
 --lambda-shift 1.0
+--lambda-boundary 0.0
+--distance-parameterization none
+--distance-scale 1.0
+--distance-gradient-reduction sum
+--preview-every 0
+--preview-count 8
+--cifar-class-conditional
 ```
 
 Allowed choices:
@@ -442,12 +509,13 @@ Allowed choices:
 --sample-direction-source: prediction | distance_gradient
 ```
 
-First implementation constraints:
+Compatibility constraints:
 
 ```text
---direction-head must be true
---train-direction-source must be prediction
---sample-direction-source should be prediction
+train_direction_source=prediction requires --direction-head
+train_direction_source=both requires --direction-head
+sample_direction_source=prediction requires --direction-head
+sample_direction_source=distance_gradient may be used with or without --direction-head
 ```
 
 SiT/ImageNet example:
@@ -488,11 +556,12 @@ torchrun --standalone --nnodes=1 --nproc_per_node=N train.py \
 
 Use `torchrun` unless `SiT/train.py` is also refactored to support a non-DDP single-process mode. The current script initializes `torch.distributed` unconditionally.
 
-Sampling CLI behavior for the first implementation:
+Sampling CLI behavior:
 
 ```text
-SiT/sample.py and SiT/sample_ddp.py should parse --backbone and --prediction distance_direction,
-but must fail clearly with NotImplementedError until sampler conversion exists.
+SiT/sample.py and SiT/sample_ddp.py parse --backbone and --prediction distance_direction.
+ODE sampling is implemented for predicted-direction and distance-gradient directions.
+SDE and likelihood sampling stay guarded because the plan does not define a score conversion.
 ```
 
 Parser changes needed in `SiT/sample.py` and `SiT/sample_ddp.py`:
@@ -519,7 +588,7 @@ Parser changes needed in `SiT/train.py`:
 - Add `--unet-arch`, with first supported value `cifar10`, for `--backbone unet`.
 - `--image-size` is currently restricted to `[256, 512]`. Allow `32` when `--dataset cifar10`.
 - `--num-classes` defaults to `1000` for ImageNet. Do not pass that default into the CIFAR UNet config. For the first unconditional CIFAR run, keep `UNetModel.num_classes=None` from the `"cifar10"` config and use empty `model_kwargs = {}`.
-- If class-conditional CIFAR is added later, add an explicit CIFAR class-conditioning flag and set `num_classes=10` in the UNet config. Do not represent unconditional CIFAR by trying to pass the string `"None"` through an integer `--num-classes` argument.
+- For class-conditional CIFAR, pass `--cifar-class-conditional`; the UNet config sets `num_classes=10`. Do not represent unconditional CIFAR by trying to pass the string `"None"` through an integer `--num-classes` argument.
 
 ## Output Contract
 
@@ -824,7 +893,7 @@ Original loss vs. shared representation equivalent:
 <tr>
 <td><code>L1 = lambda_1 * sum (D_M(x_i) - ||x_i - x_i^*||)^2</code></td>
 <td><code>L_dist = lambda_dist * ||d_pred - d_target||^2</code><br><code>d_target = ||x1 - xt||</code></td>
-<td>Use in first implementation.</td>
+<td>Implemented.</td>
 </tr>
 <tr>
 <td><code>L2 = lambda_2 * sum ||x_i_clean - G(F(x_i_clean))||^2</code></td>
@@ -834,22 +903,22 @@ Original loss vs. shared representation equivalent:
 <tr>
 <td><code>L3 = lambda_3 * sum |D_M(x_i)|^2</code> for <code>x_i in M</code></td>
 <td><code>L_boundary = lambda_boundary * ||d_pred(x1)||^2</code></td>
-<td>Optional later. Requires an extra model call at the clean target point.</td>
+<td>Implemented as an optional extra model call, enabled when <code>lambda_boundary != 0</code>.</td>
 </tr>
 <tr>
 <td><code>L4 = lambda_4 * sum (D_M(x_i) - |D_M(x_i)|)^2</code></td>
-<td>No explicit loss in the first version.</td>
-<td>Omit. Positivity can be handled later by distance parameterization such as <code>softplus</code>.</td>
+<td>No explicit extra loss.</td>
+<td>Handled by optional distance parameterization such as <code>softplus</code> plus <code>distance_scale</code>.</td>
 </tr>
 <tr>
 <td><code>L5 = lambda_5 * sum ||x_i_shift - x_i^*||^2</code></td>
 <td><code>L_shift = lambda_shift * ||x_shift - x1||^2</code><br><code>x_shift = xt + d_pred * direction</code></td>
-<td>Use in first implementation.</td>
+<td>Implemented.</td>
 </tr>
 <tr>
 <td>No separate original MPPM term. Direction comes from <code>-grad D_M</code>.</td>
 <td><code>L_dir = lambda_dir * ||direction - dir_target||^2</code><br><code>dir_target = normalize(x1 - xt)</code></td>
-<td>Use only when training a direct direction head.</td>
+<td>Implemented for direct direction, distance-gradient direction, and both.</td>
 </tr>
 </tbody>
 </table>
@@ -930,13 +999,15 @@ dir_from_gradient = -normalize(grad_xt scalar_distance(d_pred))
 
 Use `dir_from_prediction` when `train_direction_source` is `"prediction"`, use `dir_from_gradient` when it is `"distance_gradient"`, and use both when it is `"both"`.
 
-For the first implementation, only support:
+The implementation supports:
 
 ```text
 train_direction_source = "prediction"
+train_direction_source = "distance_gradient"
+train_direction_source = "both"
 ```
 
-because it uses ordinary first-order backpropagation. Treat gradient-based training as phase 2.
+`prediction` uses ordinary first-order backpropagation. `distance_gradient` and `both` require second-order gradients.
 
 This matches the MPPM idea:
 
@@ -975,15 +1046,15 @@ x_shift = xt + distance * direction
 
 If `train_direction_source="both"`, compute separate direction/shift terms for the direct prediction direction and the distance-gradient direction, then weight them separately.
 
-This `"both"` mode is also phase 2 because the distance-gradient branch requires second-order gradients during training.
+This `"both"` mode is implemented and has the same second-order-gradient cost as distance-gradient training.
 
-Optional later MPPM boundary term:
+Optional MPPM boundary term:
 
 ```text
 L_boundary = || d_pred(x1) ||^2
 ```
 
-This requires an extra model call at the clean target point, so it can wait.
+This requires an extra model call at the clean target point and is enabled with `--lambda-boundary`.
 
 Do not add LMPPM-specific losses such as:
 
@@ -1221,30 +1292,20 @@ Move the `DISTANCE_DIRECTION` branch before this assertion, because the distance
 
 For UNet/CIFAR, use the same `Transport.training_losses()` branch through the `UNetBackboneAdapter` wrapper. Do not add a separate UNet diffusion loss path unless the shared engine proves impossible to keep clean.
 
-Before adding placeholder sampler branches, or in the same patch, update `SiT/train.py` so distance/direction training does not construct `Sampler(transport)` at startup. `Sampler.__init__()` calls `transport.get_drift()` and `transport.get_score()` immediately, so a placeholder `NotImplementedError` branch will otherwise stop training before the first loss step.
+`SiT/train.py` can construct `Sampler(transport)` for distance/direction mode because ODE drift conversion is implemented.
 
-Add placeholder branches in:
+Implemented sampler behavior:
 
-- `Transport.get_drift()`
-- `Transport.get_score()`
+- `Transport.get_drift()` converts distance/direction outputs into a projection drift vector for ODE sampling.
+- `Transport.get_score()` returns an explicit guard for distance/direction mode because no score conversion is defined here.
 
-For now, the sampler conversion branches should raise:
-
-```python
-raise NotImplementedError("distance_direction prediction is not implemented yet")
-```
-
-That lets training be developed separately from ODE/SDE sampling and prevents silently running incorrect sampler math.
-
-Because `SiT/train.py` currently constructs `transport_sampler = Sampler(transport)` before the training loop, distance/direction training must use one of these setups:
+SDE and likelihood paths raise:
 
 ```python
-transport_sampler = None
-if args.prediction != "distance_direction":
-    transport_sampler = Sampler(transport)
+raise NotImplementedError("distance_direction score/SDE conversion is not implemented; use ODE sampling")
 ```
 
-or delay `Sampler(transport)` construction until the sample block. This guard is required before sampler placeholders are allowed to raise.
+That prevents silently running incorrect score-based sampler math.
 
 ## Training Script Changes
 
@@ -1288,9 +1349,9 @@ Current SiT/ImageNet assumptions to split by representation:
 - The current `assert args.image_size % 8 == 0` is a VAE-latent requirement. Apply it only when `args.representation == "latent"`.
 - `latent_size = args.image_size // 8` is only for VAE-latent runs. Pixel-space CIFAR should use `input_size=args.image_size` where needed and should not create latent-shaped tensors.
 - `vae = AutoencoderKL.from_pretrained(...)` is only needed for `representation=latent`.
-- The current pre-loop sample setup creates `zs = torch.randn(n, 4, latent_size, latent_size, ...)`; make that representation-aware or skip it entirely while distance/direction sampling is unimplemented.
+- The current pre-loop sample setup creates `zs = torch.randn(n, 4, latent_size, latent_size, ...)`; keep it only for latent-space sample generation.
 - The current experiment name uses `args.model`; use `args.model` for `backbone=sit` and `args.unet_arch` for `backbone=unet`.
-- The current pre-loop CFG setup uses `args.cfg_scale > 1.0` and selects `ema.forward_with_cfg`. `UNetBackboneAdapter` does not have `forward_with_cfg`, and distance/direction sampling is not implemented yet. For `backbone=unet` or `prediction=distance_direction`, force `use_cfg=False` for the training-time sample setup or skip the setup entirely until sampling support exists.
+- The current pre-loop CFG setup uses `args.cfg_scale > 1.0` and selects `ema.forward_with_cfg`. Distance/direction tuple CFG is implemented for SiT and class-conditional UNet; CIFAR pixel previews do not use the latent VAE sample block.
 
 Representation adapter:
 
@@ -1316,7 +1377,7 @@ Data adapter:
 - Add a CIFAR loader path for `dataset=cifar10`, for example `torchvision.datasets.CIFAR10`.
 - Normalize CIFAR images to `[-1, 1]`, matching the image range used by the ImageNet data path before VAE encoding. Do not VAE-encode CIFAR.
 - For unconditional CIFAR, use empty `model_kwargs = {}`.
-- For class-conditional CIFAR later, use `model_kwargs = dict(y=y)` and let `UNetBackboneAdapter` translate labels to `extra["label"]`.
+- For class-conditional CIFAR, use `model_kwargs = dict(y=y)` and let `UNetBackboneAdapter` translate labels to `extra["label"]`.
 
 DDP/data-loader notes:
 
@@ -1366,48 +1427,49 @@ For the first logical pass:
 
 - allow the CLI to parse `--backbone` and `--prediction distance_direction`
 - create the transport successfully
-- skip training-time sample generation for `distance_direction`, or fail clearly before constructing `Sampler`
-- fail clearly at sampler conversion with `NotImplementedError` in standalone sampling scripts
+- run ODE projection sampling for latent SiT checkpoints and pixel CIFAR UNet checkpoints
+- fail clearly for SDE and likelihood modes
 
-Later, when computation is added, sampling will need a conversion from:
+The implemented ODE conversion is:
 
 ```text
 (distance, direction) -> drift/vector field
 ```
 
-and possibly:
+The guarded non-goal is:
 
 ```text
 (distance, direction) -> score
 ```
 
-depending on ODE/SDE mode.
+for SDE/likelihood mode.
 
-If `sample_direction_source="distance_gradient"` is implemented, the sampling path cannot stay under global no-grad mode. `SiT/sample.py`, `SiT/sample_ddp.py`, and the training-time sample block currently disable gradients around sampling; gradient-direction sampling must use a scoped `torch.enable_grad()`, mark the current sample tensor with `requires_grad_(True)`, reduce the spatial distance field to a scalar per batch item before `autograd.grad`, and then detach the update before the next step. Disable CFG for this mode until the distance-gradient behavior is validated.
+For `sample_direction_source="distance_gradient"`, the sampling path cannot stay under global no-grad mode. `SiT/sample.py`, `SiT/sample_ddp.py`, and the training-time sample block use a scoped `torch.enable_grad()`, mark the current sample tensor with `requires_grad_(True)`, reduce the spatial distance field to a scalar per batch item before `autograd.grad`, and then detach the update before the next step. CFG is disabled for this mode until the distance-gradient behavior is validated.
 
 Keep sampler support explicit per backbone:
 
 - SiT/ImageNet sampling updates VAE latents and then decodes through the fixed VAE.
 - UNet/CIFAR sampling updates normalized image/pixel tensors directly and then de-normalizes from `[-1, 1]` for saving/evaluation.
 
-## Later Design Decisions
+## Design Decisions
 
-Phase 1 already fixes these choices:
+The implemented path fixes these choices:
 
 - Distance is a spatial scalar field `[B, 1, H, W]`.
 - Direct direction predictions are normalized by channel norm at each spatial position.
 - Shared helpers live in a root-level `mppm/` package, with either explicit root `PYTHONPATH` when launching from `SiT/` or a small local shim.
 - UNet imports use package-relative imports under `UNet/`, not a top-level `models` package.
+- Distance positivity is controlled by `--distance-parameterization`; currently `none` and `softplus` are supported.
+- Distance calibration is controlled by `--distance-scale`.
+- Gradient-source training supports `train_direction_source="distance_gradient"` and `"both"` with the expected second-order-gradient cost.
+- CFG for distance/direction guides the direct direction tuple output and leaves distance unguided. CFG is disabled for distance-gradient sampling.
+- The clean-target boundary term is optional and enabled by `--lambda-boundary`.
+- The projection drift scale defaults to `--mppm-alpha 1.0`.
 
-After the first direct-direction implementation works, decide:
+Still useful ablations:
 
-- Should `distance` be constrained positive with `softplus`, `exp`, or no constraint?
-- Should phase-2 training support `train_direction_source="distance_gradient"` and `"both"` despite the second-order-gradient cost?
-- Should CFG affect distance, direction, or only the reconstructed vector field?
-- Should the clean-target boundary term `L_boundary = ||d_pred(x1)||^2` be worth the extra model call?
-- What default sampler step size `alpha` should be used for the projection update?
 - Should `mppm_dummy_t` stay fixed at `0.0`, or should ablations test constants like `0.5` and `1.0`?
-- Should sampler drift use the reconstructed projection vector directly, or convert it back to a transport velocity for each path type?
+- Should sampler drift use the reconstructed projection vector directly, or convert it back to a path-specific transport velocity?
 - Should SiT/ImageNet and UNet/CIFAR share the same distance normalization, or should each representation space get its own scale calibration?
 
 ## Test Plan
@@ -1431,6 +1493,9 @@ Shared helper tests:
 - `distance_direction_loss()` returns per-sample losses with shape `[B]`, matching the existing `mean_flat` convention.
 - `distance_direction_loss()` gives near-zero loss when predictions equal the constructed targets.
 - `distance_direction_loss()` keeps gradients flowing to `dir_pred` and `d_pred`.
+- `distance_direction_loss()` supports distance-gradient and both-source training.
+- Distance parameterization, distance scaling, and boundary loss are covered.
+- Projection-vector helpers support both predicted and distance-gradient directions.
 
 SiT model tests:
 
@@ -1438,7 +1503,7 @@ SiT model tests:
 - For `in_channels=4`, SiT returns direction shape `[B, 4, H, W]` and distance shape `[B, 1, H, W]`.
 - With `direction_head=false`, SiT returns only `[B, 1, H, W]`.
 - Standard SiT mode still returns the original tensor shape and still honors `learn_sigma`.
-- `forward_with_cfg()` either raises a clear error for distance/direction mode or handles `(direction, distance)` without treating the fourth latent direction channel as distance.
+- `forward_with_cfg()` handles `(direction, distance)` without treating the fourth latent direction channel as distance.
 
 SiT transport tests:
 
@@ -1447,8 +1512,9 @@ SiT transport tests:
 - `Transport.training_losses()` reaches the distance/direction branch before the standard tensor shape assertion.
 - Distance/direction training loss can run with a dummy model returning `[B, C + 1, H, W]`.
 - Distance/direction training loss can run with a `UNetBackboneAdapter` wrapper on CIFAR-shaped pixel tensors.
-- `Transport.get_drift()` and `Transport.get_score()` raise the planned `NotImplementedError` for distance/direction.
-- `SiT/train.py` does not construct `Sampler(transport)` at startup when `args.prediction == "distance_direction"`.
+- `Transport.get_drift()` converts distance/direction output into an ODE projection drift.
+- `Transport.get_score()`, SDE sampling, and likelihood sampling raise clear guards for distance/direction mode.
+- `Sampler.sample_ode()` accepts the documented `Euler` alias for torchdiffeq's `euler`.
 - Resume logic in `SiT/train.py` creates `opt` before loading `state_dict["opt"]`.
 
 UNet model tests:
@@ -1458,6 +1524,7 @@ UNet model tests:
 - With `direction_head=false`, UNet returns only `[B, 1, 32, 32]`.
 - If `with_fourier_features=true`, output splitting still uses `data_channels=3`, not the expanded input channel count.
 - `UNetBackboneAdapter` accepts the SiT-style call `model(x, t, y=None)` and forwards to `UNetModel(x, t, extra)`.
+- `UNetBackboneAdapter.forward_with_cfg()` handles class-conditional distance/direction tuple outputs.
 - `DiscreteUNetModel` is not accidentally treated as a continuous projection model.
 
 Backbone/data factory tests:
@@ -1481,29 +1548,29 @@ Training shell tests:
 - `backbone=unet, dataset=cifar10, representation=pixel` does not create latent-shaped `[B, 4, 4, 4]` sample noise for `image_size=32`.
 - `backbone=unet` or `prediction=distance_direction` does not require `ema.forward_with_cfg` during training startup.
 - CIFAR runs either launch under `torchrun` or use an explicit tested non-DDP path.
-- Future `sample_direction_source="distance_gradient"` sampling runs inside a scoped gradient-enabled block even if the surrounding script uses no-grad mode.
+- `sample_direction_source="distance_gradient"` sampling runs inside a scoped gradient-enabled block even if the surrounding script uses no-grad mode.
 
-## Implementation Order
+## Implementation Order Status
 
-1. Add CLI support for `--backbone`, `--dataset`, `--representation`, and `--prediction distance_direction`.
-2. Add `direction_head`, `train_direction_source`, and `sample_direction_source` options.
-3. Fix `SiT/train.py` resume ordering so optimizer state is loaded only after optimizer construction.
-4. Update `SiT/train.py` so distance/direction training does not construct `Sampler(transport)` until sampler conversion exists.
-5. Add `ModelType.DISTANCE_DIRECTION`.
-6. Add placeholder `NotImplementedError` branches in sampler drift/score conversion.
-7. Add a shared output parser/helper for `(direction, distance)` outputs.
-8. Add the first implementation shared distance/direction/shift loss with `train_direction_source="prediction"` only.
-9. Add `output_mode` to SiT and make SiT output `(vector, distance)` or `distance`.
-10. Resolve UNet import/package strategy with package-relative imports and `__init__.py` files.
-11. Add `output_mode` to the continuous CIFAR UNet and make UNet output `(vector, distance)` or `distance`.
-12. Add `UNetBackboneAdapter` so UNet matches the SiT-style backbone call interface.
-13. Add a backbone factory used by `SiT/train.py`, `SiT/sample.py`, and `SiT/sample_ddp.py`.
-14. Add dataset/representation adapters for ImageNet latents and CIFAR pixels.
-15. Split VAE-only assumptions in `SiT/train.py` and sampling scripts from pixel-space CIFAR behavior.
-16. Split CFG/sample-setup assumptions so UNet and distance/direction training do not require `forward_with_cfg`.
-17. Ensure MPPM mode does not condition on sampled `t`; use a constant dummy timestep or skip/zero the timestep embedder.
-18. Update SiT `forward_with_cfg()` and the UNet wrapper to handle tuple outputs and/or distance-only output.
-19. Wire SiT training/sampling scripts to select the backbone, dataset, representation, and output mode.
-20. Add shape/unit tests for the shared loss and both backbone output adapters.
-21. Add the actual sampler conversion later, keeping latent-space and pixel-space postprocessing explicit.
-22. When adding `sample_direction_source="distance_gradient"`, add scoped gradient-enabled sampling tests before enabling the mode by default.
+1. Done: add CLI support for `--backbone`, `--dataset`, `--representation`, and `--prediction distance_direction`.
+2. Done: add `direction_head`, `train_direction_source`, and `sample_direction_source` options.
+3. Done: fix `SiT/train.py` resume ordering so optimizer state is loaded only after optimizer construction.
+4. Done: add `ModelType.DISTANCE_DIRECTION`.
+5. Done: add shared output parser/helpers for `(direction, distance)` outputs.
+6. Done: add shared distance/direction/shift loss for prediction, distance-gradient, and both-source training.
+7. Done: add optional distance parameterization, distance scaling, and boundary loss.
+8. Done: add `output_mode` to SiT and continuous CIFAR UNet.
+9. Done: resolve UNet import/package strategy with package-relative imports and `__init__.py` files.
+10. Done: add `UNetBackboneAdapter` so UNet matches the SiT-style backbone call interface.
+11. Done: add a backbone factory used by `SiT/train.py`, `SiT/sample.py`, and `SiT/sample_ddp.py`.
+12. Done: add dataset/representation adapters for ImageNet latents and CIFAR pixels.
+13. Done: split VAE-only assumptions in `SiT/train.py` and sampling scripts from pixel-space CIFAR behavior.
+14. Done: ensure MPPM mode does not condition on sampled `t`; use a constant dummy timestep or UNet `ignore_time=True`.
+15. Done: update SiT `forward_with_cfg()` and the UNet wrapper to handle tuple outputs.
+16. Done: add optional class-conditional CIFAR label plumbing and direction-only CFG.
+17. Done: wire SiT training/sampling scripts to select the backbone, dataset, representation, and output mode.
+18. Done: add ODE projection sampler conversion for predicted-direction and distance-gradient directions.
+19. Done: add scoped gradient-enabled sampling tests for `sample_direction_source="distance_gradient"`.
+20. Done: add projection preview grids for CIFAR pixel training.
+21. Done: add focused shape/unit tests for the shared loss, both backbone output adapters, CFG tuple handling, sampler conversion, and previews.
+22. Guarded: distance/direction SDE/likelihood score conversion remains intentionally unimplemented because this plan does not define a valid score mapping.

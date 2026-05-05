@@ -13,13 +13,21 @@ from .integrators import ode, sde
 
 def _load_distance_direction_helpers():
     try:
-        from mppm.distance_direction import distance_direction_loss, make_dummy_t
+        from mppm.distance_direction import (
+            distance_direction_loss,
+            make_dummy_t,
+            projection_vector_from_output,
+        )
     except ModuleNotFoundError:
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
         if repo_root not in sys.path:
             sys.path.append(repo_root)
-        from mppm.distance_direction import distance_direction_loss, make_dummy_t
-    return distance_direction_loss, make_dummy_t
+        from mppm.distance_direction import (
+            distance_direction_loss,
+            make_dummy_t,
+            projection_vector_from_output,
+        )
+    return distance_direction_loss, make_dummy_t, projection_vector_from_output
 
 class ModelType(enum.Enum):
     """
@@ -64,9 +72,14 @@ class Transport:
         train_direction_source="prediction",
         sample_direction_source="prediction",
         mppm_dummy_t=0.0,
+        mppm_alpha=1.0,
         lambda_dist=1.0,
         lambda_dir=1.0,
         lambda_shift=1.0,
+        lambda_boundary=0.0,
+        distance_parameterization="none",
+        distance_scale=1.0,
+        distance_gradient_reduction="sum",
     ):
         path_options = {
             PathType.LINEAR: path.ICPlan,
@@ -83,9 +96,14 @@ class Transport:
         self.train_direction_source = train_direction_source
         self.sample_direction_source = sample_direction_source
         self.mppm_dummy_t = mppm_dummy_t
+        self.mppm_alpha = mppm_alpha
         self.lambda_dist = lambda_dist
         self.lambda_dir = lambda_dir
         self.lambda_shift = lambda_shift
+        self.lambda_boundary = lambda_boundary
+        self.distance_parameterization = distance_parameterization
+        self.distance_scale = distance_scale
+        self.distance_gradient_reduction = distance_gradient_reduction
 
     def prior_logp(self, z):
         '''
@@ -159,15 +177,14 @@ class Transport:
         t, x0, x1 = self.sample(x1)
         t, xt, ut = self.path_sampler.plan(t, x0, x1)
         if self.model_type == ModelType.DISTANCE_DIRECTION:
-            distance_direction_loss, make_dummy_t = _load_distance_direction_helpers()
-            if self.train_direction_source != "prediction":
-                raise NotImplementedError(
-                    "distance_direction phase 1 supports only "
-                    "train_direction_source='prediction'; gradient and both modes "
-                    "are not implemented yet"
-                )
+            distance_direction_loss, make_dummy_t, _ = _load_distance_direction_helpers()
+            if self.train_direction_source in {"distance_gradient", "both"}:
+                xt = xt.detach().requires_grad_(True)
             t_model = make_dummy_t(t, self.mppm_dummy_t)
             model_output = model(xt, t_model, **model_kwargs)
+            boundary_output = None
+            if self.lambda_boundary != 0:
+                boundary_output = model(x1, t_model, **model_kwargs)
             terms = distance_direction_loss(
                 model_output,
                 xt,
@@ -178,6 +195,11 @@ class Transport:
                 lambda_dist=self.lambda_dist,
                 lambda_dir=self.lambda_dir,
                 lambda_shift=self.lambda_shift,
+                lambda_boundary=self.lambda_boundary,
+                distance_parameterization=self.distance_parameterization,
+                distance_scale=self.distance_scale,
+                boundary_output=boundary_output,
+                gradient_reduction=self.distance_gradient_reduction,
             )
             terms["pred"] = model_output
             return terms
@@ -215,9 +237,47 @@ class Transport:
     ):
         """member function for obtaining the drift of the probability flow ODE"""
         if self.model_type == ModelType.DISTANCE_DIRECTION:
-            raise NotImplementedError(
-                "distance_direction sampling drift is not implemented in phase 1"
-            )
+            _, make_dummy_t, projection_vector_from_output = _load_distance_direction_helpers()
+
+            def distance_direction_ode(x, t, model, **model_kwargs):
+                t_model = make_dummy_t(t, self.mppm_dummy_t)
+                if self.sample_direction_source == "distance_gradient":
+                    with th.enable_grad():
+                        x_req = x.detach().requires_grad_(True)
+                        model_output = model(x_req, t_model, **model_kwargs)
+                        projection_vector, _, _ = projection_vector_from_output(
+                            model_output,
+                            x_req,
+                            in_channels=x_req.shape[1],
+                            direction_head=self.direction_head,
+                            direction_source=self.sample_direction_source,
+                            distance_parameterization=self.distance_parameterization,
+                            distance_scale=self.distance_scale,
+                            gradient_reduction=self.distance_gradient_reduction,
+                            create_graph=False,
+                        )
+                    return (self.mppm_alpha * projection_vector).detach()
+
+                model_output = model(x, t_model, **model_kwargs)
+                projection_vector, _, _ = projection_vector_from_output(
+                    model_output,
+                    x,
+                    in_channels=x.shape[1],
+                    direction_head=self.direction_head,
+                    direction_source=self.sample_direction_source,
+                    distance_parameterization=self.distance_parameterization,
+                    distance_scale=self.distance_scale,
+                    gradient_reduction=self.distance_gradient_reduction,
+                    create_graph=False,
+                )
+                return self.mppm_alpha * projection_vector
+
+            def body_fn(x, t, model, **model_kwargs):
+                model_output = distance_direction_ode(x, t, model, **model_kwargs)
+                assert model_output.shape == x.shape, "Output shape from ODE solver must match input shape"
+                return model_output
+
+            return body_fn
 
         def score_ode(x, t, model, **model_kwargs):
             drift_mean, drift_var = self.path_sampler.compute_drift(x, t)
@@ -256,9 +316,12 @@ class Transport:
         """member function for obtaining score of 
             x_t = alpha_t * x + sigma_t * eps"""
         if self.model_type == ModelType.DISTANCE_DIRECTION:
-            raise NotImplementedError(
-                "distance_direction score conversion is not implemented in phase 1"
-            )
+            def unsupported_score(*args, **kwargs):
+                raise NotImplementedError(
+                    "distance_direction score/SDE conversion is not implemented; use ODE sampling"
+                )
+
+            return unsupported_score
 
         if self.model_type == ModelType.NOISE:
             score_fn = lambda x, t, model, **kwargs: model(x, t, **kwargs) / -self.path_sampler.compute_sigma_t(path.expand_t_like_x(t, x))[0]
@@ -293,6 +356,10 @@ class Sampler:
         diffusion_form="SBDM",
         diffusion_norm=1.0,
     ):
+        if self.transport.model_type == ModelType.DISTANCE_DIRECTION:
+            raise NotImplementedError(
+                "distance_direction SDE sampling needs a score conversion; use ODE sampling"
+            )
 
         def diffusion_fn(x, t):
             diffusion = self.transport.path_sampler.compute_diffusion(x, t, form=diffusion_form, norm=diffusion_norm)
@@ -420,6 +487,11 @@ class Sampler:
         - reverse: whether solving the ODE in reverse (data to noise); default to False
         """
         drift = self.drift
+        sampling_method = {
+            "Euler": "euler",
+            "Heun": "heun2",
+            "Dopri5": "dopri5",
+        }.get(sampling_method, sampling_method)
 
         t0, t1 = self.transport.check_interval(
             self.transport.train_eps,
@@ -460,6 +532,15 @@ class Sampler:
         - atol: absolute error tolerance for the solver
         - rtol: relative error tolerance for the solver
         """
+        sampling_method = {
+            "Euler": "euler",
+            "Heun": "heun2",
+            "Dopri5": "dopri5",
+        }.get(sampling_method, sampling_method)
+        if self.transport.model_type == ModelType.DISTANCE_DIRECTION:
+            raise NotImplementedError(
+                "distance_direction likelihood sampling needs a score conversion; use ordinary ODE sampling"
+            )
         def _likelihood_drift(x, t, model, **model_kwargs):
             x, _ = x
             eps = th.randint(2, x.size(), dtype=th.float, device=x.device) * 2 - 1

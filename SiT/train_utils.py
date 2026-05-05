@@ -25,9 +25,14 @@ def parse_transport_args(parser):
         choices=["prediction", "distance_gradient"],
     )
     group.add_argument("--mppm-dummy-t", type=float, default=0.0)
+    group.add_argument("--mppm-alpha", type=float, default=1.0)
     group.add_argument("--lambda-dist", type=float, default=1.0)
     group.add_argument("--lambda-dir", type=float, default=1.0)
     group.add_argument("--lambda-shift", type=float, default=1.0)
+    group.add_argument("--lambda-boundary", type=float, default=0.0)
+    group.add_argument("--distance-parameterization", type=str, default="none", choices=["none", "softplus"])
+    group.add_argument("--distance-scale", type=float, default=1.0)
+    group.add_argument("--distance-gradient-reduction", type=str, default="sum", choices=["sum", "mean"])
 
 def parse_backbone_args(parser):
     group = parser.add_argument_group("Backbone/data arguments")
@@ -35,6 +40,7 @@ def parse_backbone_args(parser):
     group.add_argument("--dataset", type=str, default="imagenet", choices=["imagenet", "cifar10"])
     group.add_argument("--representation", type=str, default="latent", choices=["latent", "pixel"])
     group.add_argument("--unet-arch", type=str, default="cifar10", choices=["cifar10"])
+    group.add_argument("--cifar-class-conditional", action="store_true")
 
 def parse_ode_args(parser):
     group = parser.add_argument_group("ODE arguments")

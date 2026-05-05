@@ -27,7 +27,7 @@ from mppm.backbones import build_backbone, validate_backbone_args, validate_chec
 
 def load_sample_state(ckpt_path, *, use_ema=True):
     if os.path.isfile(ckpt_path):
-        state = torch.load(ckpt_path, map_location=lambda storage, loc: storage)
+        state = torch.load(ckpt_path, map_location=lambda storage, loc: storage, weights_only=False)
     else:
         state = find_model(ckpt_path)
     if isinstance(state, dict) and "model" in state:
@@ -45,6 +45,11 @@ def main(mode, args):
     torch.set_grad_enabled(False)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     validate_backbone_args(args)
+    is_distance_direction = args.prediction == "distance_direction"
+    if is_distance_direction and mode == "SDE":
+        raise NotImplementedError("distance_direction currently supports ODE sampling only")
+    if is_distance_direction and args.likelihood:
+        raise NotImplementedError("distance_direction likelihood sampling is not implemented")
 
     transport = create_transport(
         args.path_type,
@@ -56,14 +61,19 @@ def main(mode, args):
         train_direction_source=args.train_direction_source,
         sample_direction_source=args.sample_direction_source,
         mppm_dummy_t=args.mppm_dummy_t,
+        mppm_alpha=args.mppm_alpha,
         lambda_dist=args.lambda_dist,
         lambda_dir=args.lambda_dir,
         lambda_shift=args.lambda_shift,
+        lambda_boundary=args.lambda_boundary,
+        distance_parameterization=args.distance_parameterization,
+        distance_scale=args.distance_scale,
+        distance_gradient_reduction=args.distance_gradient_reduction,
     )
-    if args.prediction == "distance_direction":
-        raise NotImplementedError("distance_direction sampling is not implemented yet")
-    if args.backbone != "sit" or args.representation != "latent":
+    if not is_distance_direction and (args.backbone != "sit" or args.representation != "latent"):
         raise NotImplementedError("Only SiT latent-space sampling is implemented")
+    if is_distance_direction and args.ckpt is None:
+        raise ValueError("distance_direction sampling requires --ckpt")
 
     if args.ckpt is None:
         assert args.model == "SiT-XL/2", "Only SiT-XL/2 models are available for auto-download."
@@ -75,7 +85,7 @@ def main(mode, args):
         learn_sigma = False
 
     # Load model:
-    latent_size = args.image_size // 8
+    latent_size = args.image_size // 8 if args.representation == "latent" else None
     model = build_backbone(args, SiT_models=SiT_models, latent_size=latent_size, learn_sigma=learn_sigma).to(device)
     # Auto-download a pre-trained model or load a custom SiT checkpoint from train.py:
     ckpt_path = args.ckpt or f"SiT-XL-2-{args.image_size}x{args.image_size}.pt"
@@ -113,26 +123,68 @@ def main(mode, args):
         )
     
 
-    vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-{args.vae}").to(device)
+    vae = None
+    if args.representation == "latent":
+        vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-{args.vae}").to(device)
+
+    using_cfg = args.cfg_scale > 1.0
+    if is_distance_direction and args.sample_direction_source == "distance_gradient" and using_cfg:
+        print("CFG disabled for distance-gradient sampling.")
+        using_cfg = False
+    if args.backbone == "unet" and not args.cifar_class_conditional and using_cfg:
+        print("CFG disabled for unconditional CIFAR UNet sampling.")
+        using_cfg = False
+
+    if args.representation == "pixel":
+        n = args.sample_batch_size
+        z = torch.randn(n, model.in_channels, args.image_size, args.image_size, device=device)
+        if args.cifar_class_conditional:
+            y = torch.randint(0, 10, (n,), device=device)
+            if using_cfg:
+                z = torch.cat([z, z], 0)
+                y_null = torch.full((n,), 10, device=device, dtype=torch.long)
+                y = torch.cat([y, y_null], 0)
+                model_kwargs = dict(y=y, cfg_scale=args.cfg_scale)
+                model_fn = model.forward_with_cfg
+            else:
+                model_kwargs = dict(y=y)
+                model_fn = model.forward
+        else:
+            model_kwargs = {}
+            model_fn = model.forward
+
+        start_time = time()
+        samples = sample_fn(z, model_fn, **model_kwargs)[-1]
+        if using_cfg:
+            samples, _ = samples.chunk(2, dim=0)
+        print(f"Sampling took {time() - start_time:.2f} seconds.")
+        save_image(samples, "sample.png", nrow=4, normalize=True, value_range=(-1, 1))
+        return
 
     # Labels to condition the model with (feel free to change):
     class_labels = [207, 360, 387, 974, 88, 979, 417, 279]
     
     # Create sampling noise:
     n = len(class_labels)
-    z = torch.randn(n, 4, latent_size, latent_size, device=device)
+    z = torch.randn(n, model.in_channels, latent_size, latent_size, device=device)
     y = torch.tensor(class_labels, device=device)
 
     # Setup classifier-free guidance:
-    z = torch.cat([z, z], 0)
-    y_null = torch.tensor([1000] * n, device=device)
-    y = torch.cat([y, y_null], 0)
-    model_kwargs = dict(y=y, cfg_scale=args.cfg_scale)
+    if using_cfg:
+        z = torch.cat([z, z], 0)
+        y_null = torch.tensor([args.num_classes] * n, device=device)
+        y = torch.cat([y, y_null], 0)
+        model_kwargs = dict(y=y, cfg_scale=args.cfg_scale)
+        model_fn = model.forward_with_cfg
+    else:
+        model_kwargs = dict(y=y)
+        model_fn = model.forward
 
     # Sample images:
     start_time = time()
-    samples = sample_fn(z, model.forward_with_cfg, **model_kwargs)[-1]
-    samples, _ = samples.chunk(2, dim=0)  # Remove null class samples
+    samples = sample_fn(z, model_fn, **model_kwargs)[-1]
+    if using_cfg:
+        samples, _ = samples.chunk(2, dim=0)  # Remove null class samples
     samples = vae.decode(samples / 0.18215).sample
     print(f"Sampling took {time() - start_time:.2f} seconds.")
 
@@ -158,6 +210,7 @@ if __name__ == "__main__":
     parser.add_argument("--num-classes", type=int, default=1000)
     parser.add_argument("--cfg-scale", type=float, default=4.0)
     parser.add_argument("--num-sampling-steps", type=int, default=250)
+    parser.add_argument("--sample-batch-size", type=int, default=8)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--use-ema", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--ckpt", type=str, default=None,

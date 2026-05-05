@@ -10,9 +10,14 @@ def create_transport(
     train_direction_source="prediction",
     sample_direction_source="prediction",
     mppm_dummy_t=0.0,
+    mppm_alpha=1.0,
     lambda_dist=1.0,
     lambda_dir=1.0,
     lambda_shift=1.0,
+    lambda_boundary=0.0,
+    distance_parameterization="none",
+    distance_scale=1.0,
+    distance_gradient_reduction="sum",
 ):
     """function for creating Transport object
     **Note**: model prediction defaults to velocity
@@ -83,9 +88,14 @@ def create_transport(
         train_direction_source=train_direction_source,
         sample_direction_source=sample_direction_source,
         mppm_dummy_t=mppm_dummy_t,
+        mppm_alpha=mppm_alpha,
         lambda_dist=lambda_dist,
         lambda_dir=lambda_dir,
         lambda_shift=lambda_shift,
+        lambda_boundary=lambda_boundary,
+        distance_parameterization=distance_parameterization,
+        distance_scale=distance_scale,
+        distance_gradient_reduction=distance_gradient_reduction,
     )
     
     return state

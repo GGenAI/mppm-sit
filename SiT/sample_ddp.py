@@ -49,7 +49,7 @@ def create_npz_from_sample_folder(sample_dir, num=50_000):
 
 def load_sample_state(ckpt_path, *, use_ema=True):
     if os.path.isfile(ckpt_path):
-        state = torch.load(ckpt_path, map_location=lambda storage, loc: storage)
+        state = torch.load(ckpt_path, map_location=lambda storage, loc: storage, weights_only=False)
     else:
         state = find_model(ckpt_path)
     if isinstance(state, dict) and "model" in state:
@@ -69,6 +69,15 @@ def main(mode, args):
     assert torch.cuda.is_available(), "Sampling with DDP requires at least one GPU. sample.py supports CPU-only usage"
     torch.set_grad_enabled(False)
     validate_backbone_args(args)
+    is_distance_direction = args.prediction == "distance_direction"
+    if is_distance_direction and mode == "SDE":
+        raise NotImplementedError("distance_direction currently supports ODE sampling only")
+    if is_distance_direction and args.likelihood:
+        raise NotImplementedError("distance_direction likelihood sampling is not implemented")
+    if not is_distance_direction and (args.backbone != "sit" or args.representation != "latent"):
+        raise NotImplementedError("Only SiT latent-space sampling is implemented")
+    if is_distance_direction and args.ckpt is None:
+        raise ValueError("distance_direction sampling requires --ckpt")
 
     # Setup DDP:
     dist.init_process_group("nccl")
@@ -89,14 +98,15 @@ def main(mode, args):
         train_direction_source=args.train_direction_source,
         sample_direction_source=args.sample_direction_source,
         mppm_dummy_t=args.mppm_dummy_t,
+        mppm_alpha=args.mppm_alpha,
         lambda_dist=args.lambda_dist,
         lambda_dir=args.lambda_dir,
         lambda_shift=args.lambda_shift,
+        lambda_boundary=args.lambda_boundary,
+        distance_parameterization=args.distance_parameterization,
+        distance_scale=args.distance_scale,
+        distance_gradient_reduction=args.distance_gradient_reduction,
     )
-    if args.prediction == "distance_direction":
-        raise NotImplementedError("distance_direction sampling is not implemented yet")
-    if args.backbone != "sit" or args.representation != "latent":
-        raise NotImplementedError("Only SiT latent-space sampling is implemented")
 
     if args.ckpt is None:
         assert args.model == "SiT-XL/2", "Only SiT-XL/2 models are available for auto-download."
@@ -108,7 +118,8 @@ def main(mode, args):
         learn_sigma = False
 
     # Load model:
-    latent_size = args.image_size // 8
+    latent_size = args.image_size // 8 if args.representation == "latent" else None
+    sample_spatial_size = latent_size if args.representation == "latent" else args.image_size
     model = build_backbone(args, SiT_models=SiT_models, latent_size=latent_size, learn_sigma=learn_sigma).to(device)
     # Auto-download a pre-trained model or load a custom SiT checkpoint from train.py:
     ckpt_path = args.ckpt or f"SiT-XL-2-{args.image_size}x{args.image_size}.pt"
@@ -143,9 +154,19 @@ def main(mode, args):
             last_step_size=args.last_step_size,
             num_steps=args.num_sampling_steps,
         )
-    vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-{args.vae}").to(device)
+    vae = None
+    if args.representation == "latent":
+        vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-{args.vae}").to(device)
     assert args.cfg_scale >= 1.0, "In almost all cases, cfg_scale be >= 1.0"
     using_cfg = args.cfg_scale > 1.0
+    if is_distance_direction and args.sample_direction_source == "distance_gradient" and using_cfg:
+        using_cfg = False
+        if rank == 0:
+            print("CFG disabled for distance-gradient sampling.")
+    if args.backbone == "unet" and not args.cifar_class_conditional and using_cfg:
+        using_cfg = False
+        if rank == 0:
+            print("CFG disabled for unconditional CIFAR UNet sampling.")
 
     # Create folder to save samples:
     model_string_name = args.model.replace("/", "-")
@@ -184,25 +205,34 @@ def main(mode, args):
     
     for i in pbar:
         # Sample inputs:
-        z = torch.randn(n, model.in_channels, latent_size, latent_size, device=device)
-        y = torch.randint(0, args.num_classes, (n,), device=device)
+        z = torch.randn(n, model.in_channels, sample_spatial_size, sample_spatial_size, device=device)
+        if args.backbone == "unet" and args.dataset == "cifar10":
+            y = torch.randint(0, 10, (n,), device=device) if args.cifar_class_conditional else None
+            null_label = 10
+        else:
+            y = torch.randint(0, args.num_classes, (n,), device=device)
+            null_label = args.num_classes
         
         # Setup classifier-free guidance:
         if using_cfg:
             z = torch.cat([z, z], 0)
-            y_null = torch.tensor([1000] * n, device=device)
+            y_null = torch.tensor([null_label] * n, device=device)
             y = torch.cat([y, y_null], 0)
             model_kwargs = dict(y=y, cfg_scale=args.cfg_scale)
             model_fn = model.forward_with_cfg
-        else:
+        elif y is not None:
             model_kwargs = dict(y=y)
+            model_fn = model.forward
+        else:
+            model_kwargs = {}
             model_fn = model.forward
 
         samples = sample_fn(z, model_fn, **model_kwargs)[-1]
         if using_cfg:
             samples, _ = samples.chunk(2, dim=0)  # Remove null class samples
 
-        samples = vae.decode(samples / 0.18215).sample
+        if vae is not None:
+            samples = vae.decode(samples / 0.18215).sample
         samples = torch.clamp(127.5 * samples + 128.0, 0, 255).permute(0, 2, 3, 1).to("cpu", dtype=torch.uint8).numpy()
 
         # Save samples to disk as individual .png files
