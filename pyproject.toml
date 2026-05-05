@@ -2,20 +2,29 @@
 name = "mppm-sit"
 version = "0.1.0"
 description = "PyTorch implementation of Scalable Interpolant Transformers"
-readme = "README.md"
-requires-python = ">=3.8"
+readme = "SiT/README.md"
+requires-python = ">=3.11"
 dependencies = [
     "accelerate",
-    "diffusers",
-    "numpy",
+    "diffusers==0.30.3",
+    "numpy<2",
     "pillow",
     "timm",
-    "torch>=1.13",
+    "torch==2.4.1",
     "torchdiffeq",
-    "torchvision",
+    "torchvision==0.19.1",
     "tqdm",
     "wandb",
 ]
 
 [tool.uv]
 package = false
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu121" }
+torchvision = { index = "pytorch-cu121" }
+
+[[tool.uv.index]]
+name = "pytorch-cu121"
+url = "https://download.pytorch.org/whl/cu121"
+explicit = true

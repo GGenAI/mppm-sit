@@ -3,14 +3,14 @@ channels:
   - pytorch
   - nvidia
 dependencies:
-  - python >= 3.8
-  - pytorch >= 1.13
-  - torchvision
-  - pytorch-cuda >=11.7
+  - python=3.11
+  - pytorch=2.4.1
+  - torchvision=0.19.1
+  - pytorch-cuda=12.1
   - pip
   - pip:
     - timm
-    - diffusers
+    - diffusers==0.30.3
     - accelerate
     - torchdiffeq
     - wandb
